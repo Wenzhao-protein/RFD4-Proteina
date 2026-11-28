@@ -87,7 +87,9 @@ def _ordinary_copy(value: Any) -> Any:
     if isinstance(value, Tensor):
         return value.detach().clone()
     if isinstance(value, Mapping) or hasattr(value, "keys"):
-        return {key: _ordinary_copy(value[key]) for key in value}
+        # Native Batch exposes keys()/__getitem__ but is not iterable: Python's
+        # sequence fallback would call batch[0], which only accepts string keys.
+        return {key: _ordinary_copy(value[key]) for key in value.keys()}
     if isinstance(value, list):
         return [_ordinary_copy(v) for v in value]
     if isinstance(value, tuple):
