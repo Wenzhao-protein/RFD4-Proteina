@@ -54,3 +54,22 @@ def test_ordinary_inference_does_not_enable_crystal_controller():
     with initialize_config_dir(config_dir=str(configs), version_base=None):
         cfg = compose(config_name="inference")
     assert cfg.generation.joint_crystal is None
+
+
+def test_tail_and_terminal_options_compose_without_enabling_defaults():
+    default = compose_crystal().generation.joint_crystal
+    assert default.weights.repulsion_tail == default.weights.bond_tail == 0
+    assert default.options.final_refinement_steps == 0
+    cfg = compose_crystal(
+        [
+            "generation.joint_crystal.weights.repulsion_tail=4",
+            "generation.joint_crystal.weights.bond_tail=20",
+            "generation.joint_crystal.objective_options.tail_topk=8",
+            "generation.joint_crystal.options.final_refinement_steps=64",
+            "generation.joint_crystal.options.final_refinement_factor=4",
+        ]
+    ).generation.joint_crystal
+    options = JointCrystalOptions.from_dict(cfg.options)
+    assert options.final_refinement_steps == 64 and options.final_refinement_factor == 4
+    assert cfg.weights.repulsion_tail == 4 and cfg.weights.bond_tail == 20
+    assert cfg.objective_options.tail_topk == 8

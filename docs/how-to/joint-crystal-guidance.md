@@ -186,6 +186,53 @@ changed backtracking decisions may still change the total decoder calls and
 runtime. Averaging predictions is not evidence of improved protein geometry or
 crystal packing; validate it as a separate ablation.
 
+### Optional worst-defect terms and terminal refinement
+
+The original mean penalties can decrease while a small number of defects get
+worse. Two **disabled-by-default** weights expose an experimental alternative:
+`generation.joint_crystal.weights.repulsion_tail` and
+`generation.joint_crystal.weights.bond_tail`. The first averages the largest
+`K` squared periodic overlap deficits among the same directed backbone/actual-CB
+pairs used by ordinary repulsion. The second averages the largest `K` squared
+ASU backbone bond-length violations, pooling N–CA, CA–C, C–O, and peptide C–N
+bonds with the existing 0.08 Å soft tolerance. If fewer than `K` candidates
+exist, all candidates are averaged; zeros remain eligible. Set `K` with
+`generation.joint_crystal.objective_options.tail_topk` (positive integer,
+default 16). These terms supplement the original losses and do not alter QC.
+They remain soft penalties, not guarantees of non-worsening individual defects.
+
+`generation.joint_crystal.options.final_refinement_steps` (default 0, maximum
+128) requests extra joint CA/latent proposals **after the last integration**,
+using the existing full-context decoder, objective and atom/bond motion guards.
+This differs from adding sampling index 59 to a 60-step schedule: there is no
+subsequent flow integration to overwrite an accepted terminal proposal.
+`final_refinement_factor` scales its learning rates (default 1); existing motion
+caps still apply. Rejection or no nonzero update stops refinement early. Each
+iteration can incur multiple AE decodes and one gradient calculation; it does
+not invoke another flow-model prediction. Last-step sequence-conditioning
+logits are retained only when this feature is enabled. Latents are neither
+rotated nor copied between frames.
+
+For example, a controlled experimental addition to a configured run is:
+
+```bash
+generation.joint_crystal.weights.repulsion_tail=4 \
+generation.joint_crystal.weights.bond_tail=20 \
+generation.joint_crystal.objective_options.tail_topk=16 \
+generation.joint_crystal.options.final_refinement_steps=64 \
+generation.joint_crystal.options.final_refinement_factor=4
+```
+
+These are **test settings, not established recommendations**. Inspect separate
+sampling and `final_refinement` records, their before/after loss components,
+achieved movement, and the frame limiting the bond-change guard. Iteration
+counts alone are not a measure of structural repair. A per-update CA cap of
+0.05 Å may require many accepted updates to resolve an Å-scale crossing.
+Validate the final decoded ASU and exact full-crystal copies independently,
+including contact connectivity: eliminating overlaps by separating interfaces
+does not produce a connected crystal. Default weights of zero and zero terminal
+steps preserve the previous numerical path without additional AE calls.
+
 Defaults are conservative experimental choices, not tuned parameters:
 
 | Option | Default | Meaning |

@@ -213,14 +213,49 @@ def local_geometry(decoded: Mapping[str, torch.Tensor], spec: CrystalSpec, atoms
     return sum(terms, zero) + _local_nonbonded(atoms)
 
 
+def _topk_mean(values: torch.Tensor, count: int) -> torch.Tensor:
+    """Mean of the largest min(count, N) values, including any zero entries."""
+    return values.topk(min(count, values.numel())).values.mean()
+
+
+def bond_tail_loss(decoded: Mapping[str, torch.Tensor], spec: CrystalSpec, count: int) -> torch.Tensor:
+    """Worst ASU backbone bond violations, using the existing soft tolerances.
+
+    Pool all four bond families before selecting; no sequence-context bonds or
+    other side chains enter this term. This is a restraint, not a QC threshold.
+    """
+    p = decoded["atom37_coords"][0, : spec.chain_length]
+    n, ca, c, o = p[:, 0], p[:, 1], p[:, 2], p[:, 4]
+    violations = []
+    for left, right, target in ((n, ca, 1.46), (ca, c, 1.53), (c, o, 1.24), (c[:-1], n[1:], 1.33)):
+        distance = torch.linalg.vector_norm(left - right, dim=-1)
+        violations.append(torch.relu((distance - target).abs() - 0.08).square())
+    return _topk_mean(torch.cat(violations), count)
+
+
 class CrystalObjective:
     """One scalar evaluated on one physical master and its exact neighbours."""
 
     def __init__(
-        self, spec: CrystalSpec, density: DensityField | None = None, weights: Mapping[str, float] | None = None
+        self,
+        spec: CrystalSpec,
+        density: DensityField | None = None,
+        weights: Mapping[str, float] | None = None,
+        *,
+        tail_topk: int = 16,
     ):
         self.spec, self.density = spec, density
-        self.weights = {"density": 1.0, "repulsion": 1.0, "contact": 0.1, "local_geometry": 1.0}
+        if type(tail_topk) is not int or tail_topk <= 0:
+            raise ValueError("tail_topk must be a positive integer")
+        self.tail_topk = tail_topk
+        self.weights = {
+            "density": 1.0,
+            "repulsion": 1.0,
+            "contact": 0.1,
+            "local_geometry": 1.0,
+            "repulsion_tail": 0.0,
+            "bond_tail": 0.0,
+        }
         if weights is not None:
             if set(weights) - set(self.weights):
                 raise ValueError("Unknown crystal objective weight")
@@ -245,6 +280,7 @@ class CrystalObjective:
         xyz = atoms.xyz
         zero = xyz.sum() * 0
         repulsion, count, worst = zero, 0, 0.0
+        tail_pairs = []
         for pairs in self.spec.periodic_pairs(xyz, 3.23):
             distance = pair_distances(xyz, pairs)
             threshold = torch.as_tensor(
@@ -252,6 +288,10 @@ class CrystalObjective:
             )
             overlap = torch.relu(threshold - distance)
             repulsion = repulsion + overlap.square().sum() / self.spec.chain_length
+            if self.weights["repulsion_tail"]:
+                # Per-image top K suffices for the global top K, keeping memory
+                # bounded without changing the directed periodic-pair convention.
+                tail_pairs.append(overlap.square().topk(min(self.tail_topk, len(overlap))).values)
             count += int((overlap.detach() > 0).sum())
             worst = max(worst, float(overlap.detach().max()))
         contact = zero
@@ -279,6 +319,11 @@ class CrystalObjective:
         density = zero if self.density is None else self.density.energy(ca_world)
         local = local_geometry(decoded, self.spec, atoms)
         parts = {"density": density, "repulsion": repulsion, "contact": contact, "local_geometry": local}
+        # Disabled terms do not alter the old scalar arithmetic or add decoder calls.
+        if self.weights["repulsion_tail"]:
+            parts["repulsion_tail"] = _topk_mean(torch.cat(tail_pairs), self.tail_topk) if tail_pairs else zero
+        if self.weights["bond_tail"]:
+            parts["bond_tail"] = bond_tail_loss(decoded, self.spec, self.tail_topk)
         total = sum((self.weights[k] * v for k, v in parts.items()), zero)
         info = {
             "total_loss": float(total.detach()),
@@ -289,4 +334,7 @@ class CrystalObjective:
             "directed_periodic_clashes": count,
             "worst_periodic_overlap_A": worst,
         }
+        for name in ("repulsion_tail", "bond_tail"):
+            if name in parts:
+                info[name + "_loss"] = float(parts[name].detach())
         return total, info

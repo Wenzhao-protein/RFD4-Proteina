@@ -41,6 +41,8 @@ class JointCrystalOptions:
     max_bond_change_A: float = 0.05  # noqa: N815 - A explicitly denotes Angstrom units.
     backtracks: int = 8
     ca_projection: str = "master"
+    final_refinement_steps: int = 0
+    final_refinement_factor: float = 1.0
 
     def __post_init__(self):
         if not isinstance(self.ca_projection, str) or self.ca_projection not in ("master", "consensus"):
@@ -54,6 +56,10 @@ class JointCrystalOptions:
             raise ValueError("every_steps must be a positive integer")
         if type(self.backtracks) is not int or not 0 <= self.backtracks <= 20:
             raise ValueError("backtracks must be an integer in [0, 20]")
+        if type(self.final_refinement_steps) is not int or not 0 <= self.final_refinement_steps <= 128:
+            raise ValueError("final_refinement_steps must be an integer in [0, 128]")
+        if isinstance(self.final_refinement_factor, bool):
+            raise ValueError("final_refinement_factor must be finite and positive")
         if not 0 <= self.start_t < self.end_t < 1:
             raise ValueError("Require 0 <= start_t < end_t < 1")
         for name in (
@@ -63,6 +69,7 @@ class JointCrystalOptions:
             "max_latent_shift",
             "max_atom_shift_A",
             "max_bond_change_A",
+            "final_refinement_factor",
         ):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
@@ -257,7 +264,13 @@ class JointCrystalController:
             "accepted_updates": 0,
             "nonzero_updates": 0,
             "decoder_calls": 0,
+            "final_refinement_steps": 0,
+            "final_refinement_accepted_updates": 0,
+            "final_refinement_nonzero_updates": 0,
+            "final_refinement_decoder_calls": 0,
         }
+        self._final_update_seen = False
+        self._final_sequence_logits = None
         self.last_record = None
         self.log_path = Path(log_path) if log_path is not None else None
         if self.log_path is not None:
@@ -293,6 +306,10 @@ class JointCrystalController:
         from rfproteina.encoding import UNIFIED_ATOM37_ENCODING
         from rfproteina.model_masks import compute_flow_emit_masks
 
+        # A controller can serve multiple batches. Never reuse a prior sample's
+        # terminal decoder conditions, even if this batch later fails validation.
+        self._final_update_seen = False
+        self._final_sequence_logits = None
         n, length, frames = self.spec.token_count, self.spec.chain_length, self.spec.frame_count
         p = batch["padding_mask"]
         if p.dtype != torch.bool or p.shape != (1, n) or not bool(p.all()):
@@ -338,12 +355,65 @@ class JointCrystalController:
         return ca_nm[0, : self.spec.chain_length]
 
     def finalize(self, state: Mapping[str, Tensor], batch: Any) -> dict[str, Tensor]:
-        # Exact CA output constraint only; atomistic quality still requires independent QC.
-        self._record({"event": "finalization", "atomic_copies_are_exact": False})
-        return {
+        # Preserve the original output projection before any opt-in refinement.
+        current = {
             **state,
             "bb_ca": self.spec.tie_ca(self._clean_master_ca(state["bb_ca"])).to(state["bb_ca"].dtype),
         }
+        if self.options.final_refinement_steps:
+            if not self._final_update_seen:
+                raise RuntimeError("Terminal refinement requires the final sampling update's decoder conditions")
+            terminal_initial = current
+            for iteration in range(self.options.final_refinement_steps):
+                calls_before = self.counters["decoder_calls"]
+                with proposal_precision(self.model) as precision, torch.inference_mode(False), torch.enable_grad():
+                    overrides, record = self._propose(
+                        current, batch, self._final_sequence_logits, self.options.final_refinement_factor
+                    )
+                # A rejected package must not even replace coordinates with a
+                # numerically reprojected baseline. No flow integration follows.
+                changed = bool(
+                    record["accepted"]
+                    and record["max_ca_shift_A"] + record["max_latent_shift"] > 0
+                    and any(not torch.equal(value, current[name]) for name, value in overrides.items())
+                )
+                if changed:
+                    current = {**current, **overrides}
+                calls = self.counters["decoder_calls"] - calls_before
+                self.counters["final_refinement_steps"] += 1
+                self.counters["final_refinement_accepted_updates"] += int(record["accepted"])
+                self.counters["final_refinement_nonzero_updates"] += int(changed)
+                self.counters["final_refinement_decoder_calls"] += calls
+                stop = "rejected" if not record["accepted"] else (None if changed else "no_progress")
+                record.update(
+                    event="final_refinement",
+                    iteration=iteration,
+                    factor=self.options.final_refinement_factor,
+                    precision=precision,
+                    changed=changed,
+                    decoder_calls=calls,
+                    stop_reason=stop,
+                )
+                self._record(record)
+                if stop is not None:
+                    break
+        # This is still a latent state. Independent final decode/crystal QC is
+        # required; native non-CA atoms are not made exact symmetry copies here.
+        final_record = {"event": "finalization", "atomic_copies_are_exact": False}
+        if self.options.final_refinement_steps:
+            ca_delta = (current["bb_ca"].float() - terminal_initial["bb_ca"].float()) * 10
+            z_delta = current["local_latents"].float() - terminal_initial["local_latents"].float()
+            final_record["terminal_net_displacement"] = {
+                "reference": "initial integrated state after original CA projection",
+                "all_frame_ca_max_A": float(torch.linalg.vector_norm(ca_delta, dim=-1).max()),
+                "all_frame_ca_rms_A": float(ca_delta.square().sum(-1).mean().sqrt()),
+                "master_latent_max": float(
+                    torch.linalg.vector_norm(z_delta[0, : self.spec.chain_length], dim=-1).max()
+                ),
+                "all_frame_latent_max": float(torch.linalg.vector_norm(z_delta, dim=-1).max()),
+            }
+        self._record(final_record)
+        return current
 
     def update(
         self,
@@ -365,6 +435,12 @@ class JointCrystalController:
             if value.numel() != 1 or not bool(torch.isfinite(value).all()) or not 0 <= float(value) < 1:
                 raise ValueError("Expected one finite per-modality time in [0,1)")
             times[name] = float(value)
+        if self.options.final_refinement_steps and step == nsteps - 1:
+            # Cache only the final update, including None for native decoders
+            # without a sequence readout. This is exactly the logits object the
+            # sampler returns for final formatting, captured without mutation.
+            self._final_sequence_logits = None if sequence_logits is None else sequence_logits.detach().clone()
+            self._final_update_seen = True
         self.counters["steps"] += 1
         factor = self.options.multiplier(step, times["bb_ca"])
         if factor == 0:
@@ -447,6 +523,17 @@ class JointCrystalController:
                 same = torch.equal(base[2], view[2]) and torch.equal(base[3], view[3])
                 atom_shift = float(torch.linalg.vector_norm(view[0] - base[0], dim=-1).max()) if same else math.inf
                 bond_change = float((view[1] - base[1]).abs().max()) if same else math.inf
+                bond_frame = None
+                if same:
+                    # _guard_view concatenates three [F,L] intrachain bond
+                    # families, followed by [F,L-1] peptide bonds.
+                    index = int((view[1] - base[1]).abs().argmax())
+                    block = self.spec.frame_count * self.spec.chain_length
+                    bond_frame = (
+                        (index % block) // self.spec.chain_length
+                        if index < 3 * block
+                        else (index - 3 * block) // (self.spec.chain_length - 1)
+                    )
                 guards = {
                     "same_actual_mask_and_type": same,
                     "nonincreasing_joint_objective": float(trial_energy) <= baseline_energy + 1e-7,
@@ -461,6 +548,7 @@ class JointCrystalController:
                         "guards": guards,
                         "max_atom_shift_A": atom_shift if same else None,
                         "max_bond_change_A": bond_change if same else None,
+                        "max_bond_change_frame": bond_frame,
                     }
                 )
                 if all(guards.values()):
@@ -513,7 +601,7 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
     from rfproteina.guidance.crystal.objective import CrystalObjective, DensityField
 
     values = dict(config)
-    unknown = set(values) - {"spec_file", "density_file", "weights", "options"}
+    unknown = set(values) - {"spec_file", "density_file", "weights", "options", "objective_options"}
     if unknown:
         raise ValueError(f"Unknown joint_crystal configuration keys: {sorted(unknown)}")
     spec_path = Path(values["spec_file"]).expanduser().resolve(strict=True)
@@ -522,7 +610,12 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
         Path(values["density_file"]).expanduser().resolve(strict=True) if values.get("density_file") else None
     )
     density = DensityField.from_npz(density_path) if density_path else None
-    objective = CrystalObjective(spec, density=density, weights=dict(values.get("weights") or {}))
+    objective = CrystalObjective(
+        spec,
+        density=density,
+        weights=dict(values.get("weights") or {}),
+        **dict(values.get("objective_options") or {}),
+    )
     controller = JointCrystalController(
         spec,
         objective,
@@ -539,6 +632,7 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
             "density_file": str(density_path) if density_path else None,
             "density_sha256": hashlib.sha256(density_path.read_bytes()).hexdigest() if density_path else None,
             "weights": dict(values.get("weights") or {}),
+            "objective_options": {"tail_topk": objective.tail_topk},
         }
     )
     return controller
