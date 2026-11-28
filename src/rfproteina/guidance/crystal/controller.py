@@ -40,8 +40,11 @@ class JointCrystalOptions:
     max_atom_shift_A: float = 0.5  # noqa: N815 - A explicitly denotes Angstrom units.
     max_bond_change_A: float = 0.05  # noqa: N815 - A explicitly denotes Angstrom units.
     backtracks: int = 8
+    ca_projection: str = "master"
 
     def __post_init__(self):
+        if not isinstance(self.ca_projection, str) or self.ca_projection not in ("master", "consensus"):
+            raise ValueError("ca_projection must be 'master' or 'consensus'")
         if self.active_steps is not None:
             steps = tuple(self.active_steps)
             if not steps or any(type(s) is not int or s < 0 for s in steps) or len(set(steps)) != len(steps):
@@ -89,7 +92,7 @@ def _ordinary_copy(value: Any) -> Any:
     if isinstance(value, Mapping) or hasattr(value, "keys"):
         # Native Batch exposes keys()/__getitem__ but is not iterable: Python's
         # sequence fallback would call batch[0], which only accepts string keys.
-        return {key: _ordinary_copy(value[key]) for key in value.keys()}
+        return {key: _ordinary_copy(value[key]) for key in value.keys()}  # noqa: SIM118 - Batch is not iterable.
     if isinstance(value, list):
         return [_ordinary_copy(v) for v in value]
     if isinstance(value, tuple):
@@ -274,6 +277,7 @@ class JointCrystalController:
                 )
 
     def _record(self, record: dict[str, Any]) -> None:
+        record.setdefault("ca_projection", self.options.ca_projection)
         record.setdefault("batch_index", self.counters["prepared_batches"])
         record.setdefault("counters", dict(self.counters))
         self.last_record = record
@@ -328,12 +332,17 @@ class JointCrystalController:
         linear = self.spec.tie_ca(master) - self.spec.tie_ca(torch.zeros_like(master))
         return {**state, "bb_ca": linear.to(state["bb_ca"].dtype)}
 
+    def _clean_master_ca(self, ca_nm: Tensor) -> Tensor:
+        if self.options.ca_projection == "consensus":
+            return self.spec.consensus_master_ca(ca_nm)
+        return ca_nm[0, : self.spec.chain_length]
+
     def finalize(self, state: Mapping[str, Tensor], batch: Any) -> dict[str, Tensor]:
         # Exact CA output constraint only; atomistic quality still requires independent QC.
         self._record({"event": "finalization", "atomic_copies_are_exact": False})
         return {
             **state,
-            "bb_ca": self.spec.tie_ca(state["bb_ca"][0, : self.spec.chain_length]).to(state["bb_ca"].dtype),
+            "bb_ca": self.spec.tie_ca(self._clean_master_ca(state["bb_ca"])).to(state["bb_ca"].dtype),
         }
 
     def update(
@@ -359,7 +368,7 @@ class JointCrystalController:
         self.counters["steps"] += 1
         factor = self.options.multiplier(step, times["bb_ca"])
         if factor == 0:
-            projected = self.spec.tie_ca(clean["bb_ca"][0, : self.spec.chain_length]).to(clean["bb_ca"].dtype)
+            projected = self.spec.tie_ca(self._clean_master_ca(clean["bb_ca"])).to(clean["bb_ca"].dtype)
             self._record({"event": "step", "step": step, "t": times, "active": False})
             return {"bb_ca": projected}
         with proposal_precision(self.model) as precision, torch.inference_mode(False), torch.enable_grad():
@@ -379,7 +388,7 @@ class JointCrystalController:
         cfg = self.options
         ordinary = _ordinary_copy({"clean": clean, "batch": batch, "sequence_logits": logits})
         source = ordinary["clean"]
-        master = source["bb_ca"][0, : self.spec.chain_length].float().requires_grad_(True)
+        master = self._clean_master_ca(source["bb_ca"]).float().requires_grad_(True)
         latent = source["local_latents"].float().requires_grad_(True)
         saved_rng = _capture_rng(master.device)
 

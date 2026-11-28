@@ -134,10 +134,64 @@ For an ordinary-inference control, use the same input, seed, checkpoints, sampli
 schedule and precision, with `generation.joint_crystal=null` and a different
 output directory. Evaluate both with the same independent structural criteria.
 
+### Editable experiment preset and exact trigger lists
+
+The `inference_crystal_joint` experiment exposes the optional controller without
+changing ordinary inference or the controller's original defaults:
+
+```bash
+rfd4-generate \
+  inference_experiment=inference_crystal_joint \
+  inputs=/absolute/path/six_chains_200.cif \
+  out_dir=/absolute/path/new_crystal_run \
+  generation.joint_crystal.spec_file=/absolute/path/crystal.json \
+  generation.joint_crystal.density_file=/absolute/path/density.npz \
+  generation.args.nsteps=60 \
+  'generation.joint_crystal.options.active_steps=[10,25,40,50]'
+```
+
+The list selects **zero-based sampling iteration indices**, not modality times
+or recycle passes: `[10,25,40,50]` requests the 11th, 26th, 41st and 51st
+iterations. These are opportunities for a guarded joint CA/latent update;
+backtracking can reject the proposal. They are not atom swapping operations.
+Indices must be unique nonnegative integers below `generation.args.nsteps`.
+Do not combine a non-null list with `every_steps`, `start_t` or `end_t`.
+
+Leaving `active_steps=null` preserves the original every-5 cadence, CA-time
+window `(0.2,0.9)`, and sine multiplier. Explicit list entries have multiplier
+one. Consequently, comparing the default with a later list changes both timing
+and proposal strength. To compare timing while holding the other settings fixed,
+use two explicit lists with the same length, such as `[5,10,15,20]` versus
+`[10,25,40,50]` for a 60-step trajectory. The integrator's response to a clean-state
+increment also changes with time, so equal proposal counts and caps do not imply
+equal changes to the noisy states. Inspect the logged steps and multipliers
+instead of assuming all modalities advance at the same rate.
+
+### Optional consensus of clean CA predictions
+
+`generation.joint_crystal.options.ca_projection=master` is the default and
+retains the original behavior: take the first chain's clean CA prediction and
+replicate it. Set it to `consensus` to inverse-transform all frame predictions
+into the ASU frame, average corresponding residues, recenter, and replicate
+that consensus. It is a least-squares projection with the same fixed anchor,
+cell and rotations; it does not change the number of real tokens.
+
+Consensus is used for clean-state projection and finalization. Initialization
+keeps the original rotated master noise without terminal affine translations.
+Neither mode couples subsequently added stochastic noise. Latents are never
+averaged or rotated by this option, and sequence predictions are not tied.
+Atomic proposals still use one master CA variable and full-context latent
+decoding. The projection itself requires no extra neural-network or AE forward;
+changed backtracking decisions may still change the total decoder calls and
+runtime. Averaging predictions is not evidence of improved protein geometry or
+crystal packing; validate it as a separate ablation.
+
 Defaults are conservative experimental choices, not tuned parameters:
 
 | Option | Default | Meaning |
 | --- | ---: | --- |
+| `active_steps` | `null` | Explicit zero-based update opportunities; null retains the original cadence. |
+| `ca_projection` | `master` | Use the first CA prediction; `consensus` averages aligned frame predictions. |
 | `ca_step_size` | 0.002 | Cα gradient learning rate; internal coordinates are nm. |
 | `latent_step_size` | 0.02 | Latent gradient learning rate. |
 | `max_ca_shift_A` | 0.05 | Maximum per-residue master Cα proposal displacement. |

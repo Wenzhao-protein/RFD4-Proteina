@@ -177,6 +177,35 @@ class CrystalSpec:
             copies = self.expand_atoms(master_world).reshape(1, self.token_count, 3)
             return (copies - copies.mean(1, keepdim=True)) / 10
 
+    def consensus_master_ca(self, ca_nm: torch.Tensor) -> torch.Tensor:
+        """Least-squares master from all clean-prediction frames, in centered nm.
+
+        In the ``tie_ca`` gauge, a frame is ``R_f u_l + b_f``, where the
+        residue mean of ``u`` is zero and ``b_f`` is its anchored frame center
+        minus the full-shell center. Inverse-transforming every frame and
+        averaging gives the equal-weight least-squares estimate of ``u``.
+        This is a clean-coordinate projection, not a noise initialization rule.
+        """
+        if (
+            ca_nm.shape != (1, self.token_count, 3)
+            or not ca_nm.is_floating_point()
+            or not bool(torch.isfinite(ca_nm).all())
+        ):
+            raise ValueError("Consensus CA input must be finite floating [1,frame_count*chain_length,3] in nm")
+        with torch.autocast(device_type=ca_nm.device.type, enabled=False):
+            if ca_nm.dtype in (torch.float16, torch.bfloat16):
+                ca_nm = ca_nm.float()
+            ops = torch.as_tensor(self.frames, device=ca_nm.device, dtype=ca_nm.dtype)
+            anchor = torch.as_tensor(self.anchor, device=ca_nm.device, dtype=ca_nm.dtype)
+            centers = torch.einsum("fij,j->fi", ops[:, :3, :3], anchor) + ops[:, :3, 3]
+            offsets_nm = (centers - centers.mean(0, keepdim=True)) / 10
+            local = ca_nm.reshape(self.frame_count, self.chain_length, 3) - offsets_nm[:, None, :]
+            master = torch.einsum("fij,fli->flj", ops[:, :3, :3], local).mean(0)
+            master = master - master.mean(0, keepdim=True)
+            if not bool(torch.isfinite(master).all()):
+                raise ValueError("Consensus CA projection produced nonfinite coordinates")
+            return master
+
     def master_atoms(self, decoded: Mapping[str, torch.Tensor]) -> MasterAtoms:
         co = decoded["atom37_coords"]
         mask = decoded["atom_mask"].bool()

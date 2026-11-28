@@ -1,0 +1,22 @@
+# @package _global_
+# Opt-in crystal inference. Ordinary inference still uses joint_crystal: null.
+# Supply a validated input CIF and external crystallographic specification.
+defaults:
+  - inference_on_user_inputs
+  - _self_
+
+batch_size: 1
+compile_lengths: null
+inference_backend: native
+
+generation:
+  joint_crystal:
+    spec_file: ???
+    density_file: null
+    options:
+      # null retains the original cadence and sine multiplier.
+      # A list uses zero-based indices, each with multiplier 1, e.g. [10,25,40,50].
+      # Do not also supply every_steps/start_t/end_t with a non-null list.
+      active_steps: null
+      # master retains the original projection; consensus is experimental.
+      ca_projection: master

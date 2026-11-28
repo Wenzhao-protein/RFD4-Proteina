@@ -141,7 +141,8 @@ def test_config_modes_rejected_before_controller_construction(case):
         validate_sampling_mode(**config)
 
 
-def test_full_1200_token_six_frame_controller_and_native_sampler_contract(tmp_path):
+@pytest.mark.parametrize("ca_projection", ["master", "consensus"])
+def test_full_1200_token_six_frame_controller_and_native_sampler_contract(tmp_path, ca_projection):
     # The decoder here is analytic. This checks shape/masks/flow wiring, not AE scaling or quality.
     from rfproteina.encoding import UNIFIED_ATOM37_ENCODING
 
@@ -166,7 +167,7 @@ def test_full_1200_token_six_frame_controller_and_native_sampler_contract(tmp_pa
         quadratic,
         model.decode,
         model,
-        options=JointCrystalOptions(active_steps=(0,), backtracks=1),
+        options=JointCrystalOptions(active_steps=(0,), backtracks=1, ca_projection=ca_projection),
         log_path=tmp_path / "joint_crystal.jsonl",
     )
     fm, args = sampler(latent_dim=32)
@@ -182,6 +183,7 @@ def test_full_1200_token_six_frame_controller_and_native_sampler_contract(tmp_pa
     records = [json.loads(line) for line in ctrl.log_path.read_text().splitlines()]
     active = [row for row in records if row["event"] == "step" and row["active"]]
     assert len(active) == 1 and active[0]["precision"]["settings_restored"]
+    assert active[0]["ca_projection"] == ctrl.last_record["ca_projection"] == ca_projection
 
 
 def test_documented_cli_composes_from_null_and_public_example_validates():
