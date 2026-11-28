@@ -43,6 +43,10 @@
 
 ## Try it now
 
+This personal fork also contains [experimental joint crystal guidance](docs/how-to/joint-crystal-guidance.md),
+an opt-in controller for coupled Cα/latent updates against exact ASU copies.
+It is disabled by default; see its scope and validation limits before use.
+
 No install needed: design in your browser with the Hugging Face Studio Spaces.
 
 - [RFD4-Proteina Studio (ZeroGPU)](https://huggingface.co/spaces/nvidia/rfd4-proteina-zerogpu): runs on your own ZeroGPU quota.

@@ -379,6 +379,7 @@ class Proteina(L.LightningModule):
         self.output_cif_suffix = ".cif.zst" if cfg_exp.get("compress_outputs", True) else ".cif"
 
         self.inf_cfg = inf_cfg  # Used for inference-like validation
+        self.joint_crystal_controller = None  # Constructed only by explicit inference opt-in.
         self.store_dir = store_dir if store_dir is not None else os.path.join(".", "runs", cfg_exp.run_name_)
         self._metrics_pool = MetricsPool(num_workers=0, mm_cfgs={})
         try:
@@ -1683,7 +1684,7 @@ class Proteina(L.LightningModule):
 
         Returns:
             Dict with ``atom37_coords`` ([b, n, 37, 3], Angstrom, grad), ``residue_type``
-            ([b, n], discrete), and ``padding_mask`` ([b, n]).
+            ([b, n], discrete), ``atom_mask`` ([b, n, 37], boolean), and ``padding_mask`` ([b, n]).
         """
         decode_batch = {
             **extra_info["batch"],
@@ -1696,6 +1697,7 @@ class Proteina(L.LightningModule):
         )
         return {
             "atom37_coords": formatted["coors"],
+            "atom_mask": formatted["atom_mask"],
             "residue_type": formatted["residue_type"],
             "padding_mask": formatted["padding_mask"],
         }

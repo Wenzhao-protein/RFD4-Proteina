@@ -1,0 +1,222 @@
+# Experimental joint crystal guidance
+
+This fork adds an **opt-in clean-state controller** to public RFD4-Proteina. It
+optimizes Cα coordinates and decoder latents together against the same decoded
+ASU and its exact crystallographic copies. It is an experimental optimizer, not
+a validated crystal-design pipeline or evidence of improved design success rate.
+Ordinary inference retains `generation.joint_crystal: null`.
+
+The implementation uses public model interfaces and independent geometric code.
+It does not contain the private crystal-development repository, checkpoints,
+private structures, density maps, or local deployment files.
+
+## What is synchronized
+
+Let `c` be the master-chain Cα coordinates and `z` the full conditioning-shell
+latent tensor. Every evaluation follows this path:
+
+```text
+c -> exact CA copies and one global centering -> native decoder(copies, z)
+                                               |
+                                               v
+                           decoded master atoms, in crystal coordinates
+                                               |
+                                               v
+                        exact affine atom copies R_i X_master + t_i
+                                               |
+                                               v
+                   one loss: shape + periodic repulsion + contacts + chemistry
+                                               |
+                                               v
+                  gradients to c AND z -> common backtracking -> joint accept
+```
+
+The same master atoms occur at both ends of periodic interactions. Differentiating
+only the first end would give the wrong gradient. No arbitrary rotation is applied
+to latent channels, and no decode/transform/re-encode cycle is needed. The
+decoder still sees all tokens: six 200-residue chains are **1200 real tokens**,
+not 200 tokens. Latents for the other frames remain decoder context; they are
+not asserted to decode into exact atomic replicas.
+
+At each sampling step, the clean Cα prediction is projected to the specified
+frames. At selected steps, Cα and all latent tokens receive a simultaneous
+proposal with separate step-size caps and one shared line-search multiplier.
+The public flow matcher's own clean-to-velocity conversion is then used for both
+updated modalities, including `v_guided` when present. At initialization only
+the rotational part is applied to Cα noise; full crystal translations are not
+inserted into the time-zero noise. Intermediate stochastic noisy states are not
+claimed to be exact symmetric assemblies. The final Cα state is projected again.
+
+## Supported scope and safeguards
+
+- Native full vanilla sampling, batch size one, contiguous equal-length protein
+  chains, canonical unspecified sequences, no fixed-coordinate/context tokens.
+- Exact token count and no padding; use `compile_lengths=null` for this workflow.
+  Partial diffusion, inverse folding, BioIR, search, and additional guidance are
+  rejected rather than silently bypassing this controller.
+- Existing AE weights must be FP32 and in evaluation mode. Proposals disable AMP,
+  use highest FP32 precision and math SDPA, and restore caller settings. They do
+  not cast model weights or accumulate parameter gradients.
+- Gradient, zero-step control, and trial evaluations replay the same Torch RNG
+  state without advancing the sampler's RNG. Inference tensors are copied into
+  ordinary tensors before autograd.
+- An accepted proposal must preserve actual atom masks and residue types, not
+  increase the combined objective, and stay within atom-motion and bond-change
+  guards across every decoded frame. Rejection keeps the projected Cα baseline
+  and the original latent tensor. These are relative guards, not proof that an
+  already defective input backbone is physically valid.
+
+## Geometry and density inputs
+
+Provide a JSON geometry file with these keys:
+
+| Key | Meaning |
+| --- | --- |
+| `chain_length` | Residues per frame, at least two. |
+| `cell_A` | Right-handed 3×3 cell basis; lattice vectors are **columns**, in Å. |
+| `operators_fractional` | Complete unit-cell 4×4 fractional operators, including centering. |
+| `frames_A` | Selected 4×4 Cartesian operators, translations in Å; identity first. |
+| `anchor_A` | Fixed master Cα centroid in the crystal coordinate system, in Å. |
+| `contacts_A` | Optional selected Cartesian partner operations to attract; identity prohibited. |
+
+The operators must form a group modulo lattice translations, preserve the cell,
+and have determinant +1 in Cartesian coordinates. Every selected frame and
+contact must belong to that group plus an integer lattice translation. Residue
+indices are derived from RFD4's checkpoint vocabulary; do not substitute a
+zero-based 20-amino-acid encoding.
+
+[The P4₂22 example](../examples/joint-crystal/p4222_schematic.json) has eight
+unit-cell operators and six conditioning frames of 200 residues. It is a
+**schema example**, not a docked candidate: it does not establish adequate
+contacts, interlocking, a channel, or a particular solvent fraction. Replace
+the cell, anchor, frames, and contacts with independently checked docking data.
+
+An optional `.npz` density field contains:
+
+- `sdf_A`: signed distance values, negative inside, array order **Z,Y,X**; or
+  binary `occupancy` containing both empty and occupied voxels.
+- `origin_A`: XYZ world coordinates of voxel `(0,0,0)`'s **center**, in Å.
+- `voxel_A`: positive scalar or XYZ spacings, in Å.
+- Optional `target_points_A`: nonempty K×3 target-material points in world Å.
+  Otherwise up to 512 deterministic occupied voxel centers are selected.
+
+The loader does not infer MRC origins, rescale volumes, rotate the map, or load
+pickled objects. Convert such inputs explicitly and verify alignment first.
+The shape loss combines soft Cα containment and target coverage; it allows
+departures into solvent. It is a coarse occupancy restraint, not atomwise
+electron-density fitting. It does not make protein/polyhedron volumes equal.
+
+## Running a controlled comparison
+
+Use a correctly annotated, completely unconditioned CIF containing exactly six
+200-residue protein chains in the same order as the frames. The ordinary input
+preparation documentation applies; do not invent padding or hidden extra chains.
+With a matching installed public model and AE, the opt-in command is:
+
+```bash
+rfd4-generate \
+  inputs=/absolute/path/six_chains_200.cif \
+  out_dir=/absolute/path/new_crystal_run \
+  batch_size=1 num_replicates=1 seed=17 compile_lengths=null inference_backend=native \
+  '+generation.joint_crystal.spec_file=/absolute/path/crystal.json' \
+  '+generation.joint_crystal.density_file=/absolute/path/density.npz' \
+  '+generation.joint_crystal.options.every_steps=5' \
+  '+generation.joint_crystal.options.start_t=0.2' \
+  '+generation.joint_crystal.options.end_t=0.9'
+```
+
+Omit `density_file` only for an intentional no-density ablation. Alternatively,
+set `options.active_steps` to a list of zero-based indices, and omit the three
+cadence options above. Always use a fresh output directory. `joint_crystal.jsonl`
+records source hashes, effective options, every trial, loss components, motion,
+mask/type stability, acceptance/rejection, precision restoration, and counters.
+For an ordinary-inference control, use the same input, seed, checkpoints, sampling
+schedule and precision, with `generation.joint_crystal=null` and a different
+output directory. Evaluate both with the same independent structural criteria.
+
+Defaults are conservative experimental choices, not tuned parameters:
+
+| Option | Default | Meaning |
+| --- | ---: | --- |
+| `ca_step_size` | 0.002 | Cα gradient learning rate; internal coordinates are nm. |
+| `latent_step_size` | 0.02 | Latent gradient learning rate. |
+| `max_ca_shift_A` | 0.05 | Maximum per-residue master Cα proposal displacement. |
+| `max_latent_shift` | 0.02 | Maximum per-token latent proposal norm. |
+| `max_atom_shift_A` | 0.5 | Maximum actual backbone/CB movement after decoding. |
+| `max_bond_change_A` | 0.05 | Maximum change in a checked backbone bond length. |
+| `backtracks` | 8 | Halvings after the first trial; both modalities share α. |
+
+Weights are `density=1`, `repulsion=1`, `contact=0.1`, `local_geometry=1`.
+Density uses Å²; local geometry mixes squared distance and dimensionless angular
+and chirality penalties. This weighted sum is not a physical energy or force
+field. Monitor components separately: one improving term can offset another.
+Very small accepted moves do not establish a practically useful improvement.
+
+## Clash and contact scope
+
+Periodic repulsion enumerates **all** symmetry/lattice images within the
+finite interaction range, including images outside the six conditioning frames.
+Reciprocal-cell bounds support skew cells and unwrapped atoms. Exceeding the
+image budget raises an error instead of truncating the crystal.
+
+Only actual N, Cα, C, O and non-Gly Cβ atoms contribute to clash restraints.
+Other sidechain atoms and nonexistent/virtual Gly Cβ atoms are excluded.
+The soft thresholds are a generic 2.2 Å floor, a 3.0 Å carbon-pair floor, and
+backbone radii sums (N 1.265, Cα 1.575, C 1.615, O 0.945 Å). Periodic counts are
+**directed**; inverse-related pairs are both included. Intrachain repulsion
+excludes atoms within three bonds in the backbone/CB topology.
+
+Contacts attract selected N/Cα/C/O partner pairs using the five closest atom
+pairs and three distinct residues on each side, toward ≤4.5 Å. A saturated
+contact loss alone is not a valid interface: repulsion is independent. Contacts
+are caller-selected, not inferred to be essential merely because a Voronoi face
+exists. Neither contact area nor global 3D connectivity nor interlock topology
+is certified by this loss.
+
+## Exact atomic output and independent validation
+
+The standard native output contains separately decoded context chains. **Do not
+treat those chains as exact crystal mates**, even when their Cα coordinates are
+tied. For physical analysis, use the first decoded ASU and transform every actual
+atom. For example, with the controller's `spec` and native guidance `decoded`:
+
+```python
+spec.master_atoms(decoded)  # validate the master backbone/CB and token contract
+length = spec.chain_length
+master = decoded['atom37_coords'][0, :length]  # Angstrom, [L,37,3]
+mask = decoded['atom_mask'][0, :length]
+world = master - master[:, 1].mean(0) + master.new_tensor(spec.anchor)
+copies = spec.expand_atoms(world)  # [F,L,37,3], exact whole-atom transforms
+actual_atoms_per_copy = copies[:, mask]  # never export masked atom slots
+```
+
+These are the selected conditioning frames; use the complete space-group
+operators and connected lattice neighbors for crystal validation. Preserve the
+real cell, fractional operators, master position, chain labels and coordinates
+when exporting to CIF. Do not label a finite expanded assembly as a fresh ASU
+and expand it a second time. File export is not automatically replaced by this
+experimental controller.
+
+Validate (1) the master ASU and (2) its exact expanded connected assembly with
+the independent Backbone Sanity pipeline. Separately check complete periodic
+BB+CB clashes, lattice contact-graph rank/3D connectivity, and the requested
+noncovalent interlocking geometry. An optimizer accepting an update is not a
+crystal pass, and it cannot prove the dominant cause of previous failures.
+
+## Tests
+
+```bash
+python -m pytest tests/guidance -q
+# Optional trusted local Lightning checkpoint; never deserialize an untrusted file.
+RFD4_REAL_AE_CKPT=/absolute/path/released-ae.ckpt \
+  python -m pytest tests/guidance/test_crystal_real_ae.py -q -s
+```
+
+The CPU suite tests independent periodic-image and finite-difference oracles,
+coordinate units/gauges, atom scope, masks, precision, token accounting, controller
+rollback, and sampler integration. The opt-in real-AE checks use synthetic small
+chains and exercise the released decoder and actual gradients. They do not run
+a full 1200-token diffusion trajectory or measure crystal-design pass rates.
+
+See the [validation record](joint-crystal-validation.md) for the measured results,
+the test environment, and the remaining checks before campaign use.

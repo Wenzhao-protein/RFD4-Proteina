@@ -1,6 +1,7 @@
 import math
 from collections.abc import Callable, Sequence
 from functools import partial
+from typing import Any
 
 import lightning as L
 import torch
@@ -712,6 +713,7 @@ class ProductSpaceFlowMatcher(L.LightningModule):
         dump_noisy_trajectories: bool = False,
         guidance_w: float = 1.0,
         guidance_model: Callable | None = None,
+        clean_state_transform: Any | None = None,
     ) -> tuple[dict[str, Tensor], dict[str, Tensor | list[dict] | None]]:
         r"""
         Generates samples by simulating the
@@ -749,6 +751,9 @@ class ProductSpaceFlowMatcher(L.LightningModule):
             guidance_model: Optional differentiable-metric gradient guidance. Called each
                 step with the clean prediction ``x_1_pred``; returns a per-modality ``delta``
                 added to the integrated state.
+            clean_state_transform: Optional per-run controller with prepare/initialize/update/finalize
+                methods. Its clean-prediction overrides are converted by the native velocity
+                formula before integration. Mutually exclusive with other guidance.
 
         Returns:
             Tuple of (x, additional_info) where:
@@ -771,6 +776,11 @@ class ProductSpaceFlowMatcher(L.LightningModule):
 
         trajectory_steps: list[dict] = []
 
+        if clean_state_transform is not None:
+            if guidance_model is not None or guidance_w != 1.0:
+                raise ValueError("A clean-state transform cannot be combined with other guidance")
+            clean_state_transform.prepare(batch)
+
         # Get diffusion schedule using extracted method
         ts, gt = self.sample_schedule(nsteps=nsteps, sampling_model_args=sampling_model_args)
 
@@ -790,6 +800,8 @@ class ProductSpaceFlowMatcher(L.LightningModule):
 
             # Keep only tokens that carry each modality.
             x = self.apply_flow_emit_masks(x, batch)
+            if clean_state_transform is not None:
+                x = clean_state_transform.initialize(x, batch)
 
             x_1_pred = None
             nn_out = None
@@ -818,6 +830,26 @@ class ProductSpaceFlowMatcher(L.LightningModule):
 
                 x_1_pred = self.nn_out_to_clean_sample_prediction(batch=batch, nn_out=nn_out)
                 # Dict[data_mode, torch.Tensor]
+
+                if clean_state_transform is not None:
+                    overrides = clean_state_transform.update(
+                        clean=x_1_pred, state=x, batch=batch, t=t, step=step, nsteps=nsteps,
+                        sequence_logits=nn_out.get("sequence", {}).get("logits"),
+                    )
+                    for mode, value in overrides.items():
+                        if mode not in self.data_modes or value.shape != x[mode].shape:
+                            raise ValueError("Clean-state transform returned an unknown modality or incorrect shape")
+                        if not bool(torch.isfinite(value).all()):
+                            raise FloatingPointError("Nonfinite transformed clean prediction")
+                        # A fresh dictionary is essential: the public converter retains an existing v.
+                        converted = self.base_flow_matchers[mode].nn_out_add_simulation_tensor(
+                            x_t=x[mode], t=t[mode], emit_mask=flow_emit_masks[mode], nn_out={"x_1": value},
+                        )
+                        nn_out[mode]["x_1"] = value
+                        nn_out[mode]["v"] = converted["v"]
+                        if "v_guided" in nn_out[mode]:
+                            nn_out[mode]["v_guided"] = converted["v"]
+                        x_1_pred[mode] = value
 
                 simulation_step_params = {
                     data_mode: sampling_model_args[data_mode]["simulation_step_params"] for data_mode in self.data_modes
@@ -853,6 +885,8 @@ class ProductSpaceFlowMatcher(L.LightningModule):
 
                 # Reapply emit masks after simulation and guidance updates.
                 x = self.apply_flow_emit_masks(x, batch)
+                if clean_state_transform is not None and step == nsteps - 1:
+                    x = clean_state_transform.finalize(x, batch)
 
                 # Collect trajectory snapshot (x_1 = clean prediction, x_t = noisy state)
                 if save_trajectory_every > 0 and (step % save_trajectory_every == 0 or step == nsteps - 1):

@@ -487,6 +487,7 @@ def load_ckpt_n_configure_inference(cfg: dict, model: Proteina | None = None) ->
 
     model.search_strategy = None
     model.guidance_model = None
+    model.joint_crystal_controller = None
 
     if cfg.get("search") is not None:
         search_strategy = configure_search_strategy_from_cfg(cfg.search)
@@ -504,6 +505,20 @@ def load_ckpt_n_configure_inference(cfg: dict, model: Proteina | None = None) ->
             insertion_fn=model.insertion_mapping_for_guidance,
         )
         model.configure_guidance(guidance_model)
+
+    joint_config = cfg.generation.get("joint_crystal")
+    if joint_config is not None:
+        # Lazy import: disabled inference does not construct or import the experimental optimizer.
+        from rfproteina.guidance.crystal.controller import build_controller, validate_sampling_mode
+
+        validate_sampling_mode(
+            backend=inference_backend(cfg),
+            batch_size=cfg.get("batch_size", 1),
+            search=model.search_strategy,
+            guidance=model.guidance_model,
+            args=cfg.generation.args,
+        )
+        model.joint_crystal_controller = build_controller(joint_config, model, model.store_dir)
 
     if inference_backend(cfg) == "bioir":
         configure_bioir(model, cfg)

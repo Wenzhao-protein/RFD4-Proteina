@@ -1,0 +1,292 @@
+"""Joint shape, local geometry, and exact periodic backbone/CB penalties.
+
+These are optimization restraints, not a molecular force field or final crystal
+quality certification. Distances and the shape field use Angstrom throughout.
+The periodic sum is directed and divided by ASU chain length (not a claim of
+physical energy per cell). Density is soft; it does not veto solvent occupancy.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from scipy.ndimage import distance_transform_edt
+from scipy.spatial import cKDTree
+
+from .geometry import CrystalSpec, MasterAtoms, pair_distances
+
+
+class DensityField:
+    """Fixed world-coordinate signed distance field plus target coverage.
+
+    SDF is negative inside. Array axes are Z,Y,X; origin and voxel spacing are
+    X,Y,Z, at voxel CENTERS. No automatic scaling, alignment, or RNG consumption.
+    """
+
+    def __init__(
+        self,
+        sdf_A: Any,
+        origin_A: Any,
+        voxel_A: Any,
+        target_points_A: Any,
+        clearance_A: float = 1.0,
+        coverage_weight: float = 0.5,
+        temperature_A2: float = 1.0,
+    ):
+        self.sdf = np.array(sdf_A, dtype=float, copy=True)
+        self.origin = np.asarray(origin_A, dtype=float)
+        self.voxel = np.broadcast_to(np.asarray(voxel_A, dtype=float), (3,)).copy()
+        self.targets = np.asarray(target_points_A, dtype=float)
+        if self.sdf.ndim != 3 or min(self.sdf.shape) < 2 or not np.isfinite(self.sdf).all():
+            raise ValueError("sdf_A must be finite Z,Y,X with at least two voxels per axis")
+        if (
+            self.origin.shape != (3,)
+            or not np.isfinite(self.origin).all()
+            or not np.isfinite(self.voxel).all()
+            or np.any(self.voxel <= 0)
+        ):
+            raise ValueError("Finite XYZ origin and positive voxel sizes required")
+        if (
+            self.targets.ndim != 2
+            or self.targets.shape[1] != 3
+            or not len(self.targets)
+            or not np.isfinite(self.targets).all()
+        ):
+            raise ValueError("target_points_A must be nonempty finite [K,3]")
+        if (
+            not np.isfinite([clearance_A, coverage_weight, temperature_A2]).all()
+            or clearance_A < 0
+            or coverage_weight < 0
+            or temperature_A2 <= 0
+        ):
+            raise ValueError("Invalid density restraint parameters")
+        self.clearance = float(clearance_A)
+        self.coverage_weight = float(coverage_weight)
+        self.temperature = float(temperature_A2)
+
+    @classmethod
+    def from_npz(cls, path: str | Path) -> DensityField:
+        """Read the documented portable schema, never pickled objects.
+
+        Supply sdf_A or a binary occupancy array; optional target_points_A.
+        With occupancy, choose up to 512 reproducible occupied voxel centers.
+        """
+        with np.load(path, allow_pickle=False) as data:
+            origin = np.asarray(data["origin_A"], dtype=float)
+            voxel = np.broadcast_to(np.asarray(data["voxel_A"], dtype=float), (3,)).copy()
+            if "sdf_A" in data:
+                sdf = np.asarray(data["sdf_A"], dtype=float)
+                inside = sdf < 0
+            else:
+                occupancy = np.asarray(data["occupancy"])
+                if (
+                    occupancy.ndim != 3
+                    or not np.isin(occupancy, [0, 1]).all()
+                    or not occupancy.any()
+                    or occupancy.all()
+                ):
+                    raise ValueError("occupancy must contain both filled and empty voxels")
+                inside = occupancy.astype(bool)
+                sdf = distance_transform_edt(~inside, sampling=voxel[::-1]) - distance_transform_edt(
+                    inside, sampling=voxel[::-1]
+                )
+            if "target_points_A" in data:
+                targets = np.asarray(data["target_points_A"], dtype=float)
+            else:
+                zyx = np.argwhere(inside)
+                if not len(zyx):
+                    raise ValueError("Density has no target material")
+                # Evenly spaced indices, independent of global random state.
+                ids = np.linspace(0, len(zyx) - 1, min(512, len(zyx)), dtype=int)
+                targets = origin + zyx[ids, ::-1] * voxel
+        return cls(sdf, origin, voxel, targets)
+
+    def energy(self, points_A: torch.Tensor) -> torch.Tensor:
+        if points_A.ndim != 2 or points_A.shape[1] != 3 or not len(points_A):
+            raise ValueError("Density input must be nonempty [N,3] coordinates in Angstrom")
+
+        def tensor(x: Any) -> torch.Tensor:
+            return torch.as_tensor(x, device=points_A.device, dtype=points_A.dtype)
+
+        origin, voxel = tensor(self.origin), tensor(self.voxel)
+        size = tensor(np.asarray(self.sdf.shape[::-1]) - 1)
+        index = (points_A - origin) / voxel
+        clamped = torch.maximum(torch.minimum(index, size), torch.zeros_like(index))
+        sample_grid = (clamped / size * 2 - 1).reshape(1, 1, 1, -1, 3)
+        sdf = F.grid_sample(
+            tensor(self.sdf)[None, None], sample_grid, mode="bilinear", padding_mode="border", align_corners=True
+        ).reshape(-1)
+        outside = torch.linalg.vector_norm((index - clamped) * voxel, dim=-1)
+        sdf = torch.where(outside > 0, sdf.clamp_min(0) + outside, sdf)
+        containment = torch.relu(sdf + self.clearance).square().mean()
+        d2 = torch.cdist(tensor(self.targets), points_A).square()
+        coverage = (
+            -self.temperature * torch.logsumexp(-d2 / self.temperature, dim=1)
+            + self.temperature * np.log(len(points_A))
+        ).mean()
+        return containment + self.coverage_weight * coverage
+
+
+def _thresholds(kinds_a: np.ndarray, kinds_b: np.ndarray) -> np.ndarray:
+    # Scope is N,CA,C,O,CB; typed radii apply only to backbone/backbone.
+    radii = np.array([1.265, 1.575, 1.615, 0.945, 0.0])
+    threshold = np.full(np.broadcast_shapes(np.shape(kinds_a), np.shape(kinds_b)), 2.2)
+    carbon = np.isin(kinds_a, [1, 2, 4]) & np.isin(kinds_b, [1, 2, 4])
+    threshold = np.maximum(threshold, np.where(carbon, 3.0, 0))
+    typed = np.where((kinds_a < 4) & (kinds_b < 4), radii[kinds_a] + radii[kinds_b], 0)
+    return np.maximum(threshold, typed)
+
+
+def _local_nonbonded(atoms: MasterAtoms) -> torch.Tensor:
+    """Short-range intrachain restraint, excluding 1-2/1-3/1-4 bond topology."""
+    xyz = atoms.xyz
+    pairs = cKDTree(xyz.detach().double().cpu().numpy()).query_pairs(3.23, output_type="ndarray")
+    lookup = {(int(r), int(k)): i for i, (r, k) in enumerate(zip(atoms.residue, atoms.kind, strict=True))}
+    graph = [set() for _ in range(len(xyz))]
+    for (r, k), i in lookup.items():
+        adjacent = []
+        for a, b in ((0, 1), (1, 2), (2, 3), (1, 4)):
+            if k == a:
+                adjacent.append((r, b))
+            if k == b:
+                adjacent.append((r, a))
+        if k == 2:
+            adjacent.append((r + 1, 0))
+        if k == 0:
+            adjacent.append((r - 1, 2))
+        graph[i].update(lookup[a] for a in adjacent if a in lookup)
+    exclusions = []
+    for i in range(len(xyz)):
+        visited, frontier = {i}, {i}
+        for _ in range(3):
+            frontier = {b for a in frontier for b in graph[a]} - visited
+            visited.update(frontier)
+        exclusions.append(visited)
+    pairs = np.asarray([(i, j) for i, j in pairs if j not in exclusions[i]], dtype=int).reshape(-1, 2)
+    if not len(pairs):
+        return xyz.sum() * 0
+    i, j = pairs.T
+    d = torch.linalg.vector_norm(xyz[i] - xyz[j], dim=-1)
+    threshold = torch.as_tensor(_thresholds(atoms.kind[i], atoms.kind[j]), device=d.device, dtype=d.dtype)
+    return torch.relu(threshold - d).square().sum() / len(atoms.sequence)
+
+
+def local_geometry(decoded: Mapping[str, torch.Tensor], spec: CrystalSpec, atoms: MasterAtoms) -> torch.Tensor:
+    """Soft bond/angle/peptide-planarity/chirality restraints plus local clashes.
+
+    Tolerances are optimization choices, NOT replacements for Backbone Sanity
+    acceptance criteria. Gly has no CB; cis and trans peptide planes are allowed.
+    """
+    p = decoded["atom37_coords"][0, : spec.chain_length]
+    n, ca, c, o = p[:, 0], p[:, 1], p[:, 2], p[:, 4]
+    zero = atoms.xyz.sum() * 0
+    terms = []
+    for left, right, target in ((n, ca, 1.46), (ca, c, 1.53), (c, o, 1.24), (c[:-1], n[1:], 1.33)):
+        distance = torch.linalg.vector_norm(left - right, dim=-1)
+        terms.append(torch.relu((distance - target).abs() - 0.08).square().mean())
+    for a, b, d, target in (
+        (n, ca, c, 111),
+        (ca, c, o, 120),
+        (ca[:-1], c[:-1], n[1:], 116),
+        (c[:-1], n[1:], ca[1:], 122),
+    ):
+        u, v = F.normalize(a - b, dim=-1), F.normalize(d - b, dim=-1)
+        cosine = (u * v).sum(-1)
+        low, high = np.cos(np.deg2rad(target + 20)), np.cos(np.deg2rad(target - 20))
+        terms.append((torch.relu(low - cosine).square() + torch.relu(cosine - high).square()).mean())
+    b0, b1, b2 = c[:-1] - ca[:-1], n[1:] - c[:-1], ca[1:] - n[1:]
+    plane1 = F.normalize(torch.linalg.cross(b0, b1), dim=-1)
+    plane2 = F.normalize(torch.linalg.cross(b1, b2), dim=-1)
+    terms.append(torch.linalg.cross(plane1, plane2).square().sum(-1).mean())
+    cb_present = atoms.mask[:, 4]
+    if bool(cb_present.any()):
+        u = F.normalize(n[cb_present] - ca[cb_present], dim=-1)
+        v = F.normalize(c[cb_present] - ca[cb_present], dim=-1)
+        w = F.normalize(p[cb_present, 3] - ca[cb_present], dim=-1)
+        handedness = (torch.linalg.cross(u, v) * w).sum(-1)
+        terms.append(torch.relu(0.05 - handedness).square().mean())
+    return sum(terms, zero) + _local_nonbonded(atoms)
+
+
+class CrystalObjective:
+    """One scalar evaluated on one physical master and its exact neighbours."""
+
+    def __init__(
+        self, spec: CrystalSpec, density: DensityField | None = None, weights: Mapping[str, float] | None = None
+    ):
+        self.spec, self.density = spec, density
+        self.weights = {"density": 1.0, "repulsion": 1.0, "contact": 0.1, "local_geometry": 1.0}
+        if weights is not None:
+            if set(weights) - set(self.weights):
+                raise ValueError("Unknown crystal objective weight")
+            self.weights.update(weights)
+        if any(not np.isfinite(w) or w < 0 for w in self.weights.values()):
+            raise ValueError("Objective weights must be finite and nonnegative")
+
+    def __call__(
+        self, state: Mapping[str, torch.Tensor], decoded: Mapping[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        # Crystal geometry must not be rounded by an enclosing BF16 AMP context.
+        with torch.autocast(device_type=decoded["atom37_coords"].device.type, enabled=False):
+            decoded = dict(decoded)
+            if decoded["atom37_coords"].dtype in (torch.float16, torch.bfloat16):
+                decoded["atom37_coords"] = decoded["atom37_coords"].float()
+            return self._evaluate(state, decoded)
+
+    def _evaluate(
+        self, state: Mapping[str, torch.Tensor], decoded: Mapping[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        atoms = self.spec.master_atoms(decoded)
+        xyz = atoms.xyz
+        zero = xyz.sum() * 0
+        repulsion, count, worst = zero, 0, 0.0
+        for pairs in self.spec.periodic_pairs(xyz, 3.23):
+            distance = pair_distances(xyz, pairs)
+            threshold = torch.as_tensor(
+                _thresholds(atoms.kind[pairs.i], atoms.kind[pairs.j]), device=xyz.device, dtype=xyz.dtype
+            )
+            overlap = torch.relu(threshold - distance)
+            repulsion = repulsion + overlap.square().sum() / self.spec.chain_length
+            count += int((overlap.detach() > 0).sum())
+            worst = max(worst, float(overlap.detach().max()))
+        contact = zero
+        # Backbone N/CA/C/O, real residues on both sides. A contact at zero distance
+        # cannot itself be considered valid: periodic repulsion remains separate.
+        nco = atoms.kind < 4
+        x = xyz[nco]
+        residue = atoms.residue[nco]
+        for op in self.spec.contacts:
+            r = torch.as_tensor(op[:3, :3], device=xyz.device, dtype=xyz.dtype)
+            t = torch.as_tensor(op[:3, 3], device=xyz.device, dtype=xyz.dtype)
+            distances = torch.cdist(x, x @ r.T + t)
+            closest = distances.flatten().topk(min(5, distances.numel()), largest=False).values
+            left = torch.stack([distances[residue == ri].min() for ri in range(self.spec.chain_length)])
+            right = torch.stack([distances[:, residue == ri].min() for ri in range(self.spec.chain_length)])
+            selected = [
+                closest,
+                left.topk(min(3, len(left)), largest=False).values,
+                right.topk(min(3, len(right)), largest=False).values,
+            ]
+            contact = contact + sum(torch.relu(d - 4.5).square().mean() for d in selected) / (
+                3 * len(self.spec.contacts)
+            )
+        ca_world = xyz[atoms.kind == 1]
+        density = zero if self.density is None else self.density.energy(ca_world)
+        local = local_geometry(decoded, self.spec, atoms)
+        parts = {"density": density, "repulsion": repulsion, "contact": contact, "local_geometry": local}
+        total = sum((self.weights[k] * v for k, v in parts.items()), zero)
+        info = {
+            "total_loss": float(total.detach()),
+            "density_loss": float(density.detach()),
+            "periodic_repulsion_loss": float(repulsion.detach()),
+            "contact_loss": float(contact.detach()),
+            "local_geometry_loss": float(local.detach()),
+            "directed_periodic_clashes": count,
+            "worst_periodic_overlap_A": worst,
+        }
+        return total, info

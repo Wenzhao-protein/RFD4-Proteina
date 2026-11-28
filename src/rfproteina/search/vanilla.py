@@ -219,6 +219,9 @@ class VanillaStrategy(SearchStrategy):
         n = batch["padding_mask"].shape[1]
 
         partial_t_dict = resolve_partial_t(model.inf_cfg.args, model.fm, model.inf_cfg.model)
+        crystal_controller = getattr(model, "joint_crystal_controller", None)
+        if crystal_controller is not None and (partial_t_dict or inverse_folding_method is not None):
+            raise ValueError("joint_crystal does not support partial diffusion or inverse folding")
 
         # Call simulation (batch already has atom37 format from pipeline)
         nsteps = model.inf_cfg.args.nsteps
@@ -290,6 +293,7 @@ class VanillaStrategy(SearchStrategy):
                 dump_noisy_trajectories=dump_noisy_trajectories,
                 guidance_w=model.inf_cfg.args.get("guidance_w", 1.0),
                 guidance_model=model.guidance_model,
+                clean_state_transform=crystal_controller,
             )
 
         batch["sequence_logits"] = extra_info.get("sequence_logits")

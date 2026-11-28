@@ -14,6 +14,10 @@ condition_on_recycle_remaining: true  # Provide the remaining-pass feature after
 # Used for labeling output metrics if computed
 val_set_name_override: null
 
+# Experimental clean-state crystal optimization. Null preserves ordinary inference.
+# Requires an external spec, native/full/vanilla sampling, and batch_size=1.
+joint_crystal: null
+
 args:
   nsteps: 60
 
