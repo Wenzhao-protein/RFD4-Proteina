@@ -39,6 +39,8 @@ generation:
       ca_projection: master
       # Additional guarded CA/latent updates on the final integrated state.
       final_refinement_steps: 0
+      gradient_balance: 'off'
+      gradient_balance_rms_floor: 1.0
       final_refinement_factor: 1.0
       # Optional per-item master geometry guard: off, terminal, or all.
       geometry_quality_guard: 'off'

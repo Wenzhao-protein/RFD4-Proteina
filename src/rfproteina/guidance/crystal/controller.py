@@ -47,8 +47,19 @@ class JointCrystalOptions:
     geometry_quality_guard: str = "off"
     geometry_guard_tolerance: float = 1e-5
     final_decode_precision: str = "native"
+    gradient_balance: str = "off"
+    gradient_balance_rms_floor: float = 1.0
 
     def __post_init__(self):
+        if self.gradient_balance not in ("off", "terminal", "all"):
+            raise ValueError("gradient_balance must be 'off', 'terminal', or 'all'")
+        if (
+            isinstance(self.gradient_balance_rms_floor, bool)
+            or not isinstance(self.gradient_balance_rms_floor, Real)
+            or not math.isfinite(self.gradient_balance_rms_floor)
+            or self.gradient_balance_rms_floor <= 0
+        ):
+            raise ValueError("gradient_balance_rms_floor must be finite and positive")
         if self.final_decode_precision not in ("native", "guidance"):
             raise ValueError("final_decode_precision must be 'native' or 'guidance'")
         if self.geometry_quality_guard not in ("off", "terminal", "all"):
@@ -119,6 +130,53 @@ def _ordinary_copy(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(_ordinary_copy(v) for v in value)
     return value
+
+
+def _balanced_component_gradients(
+    parts: Mapping[str, Tensor],
+    weights: Mapping[str, float],
+    master: Tensor,
+    latent: Tensor,
+    cfg: JointCrystalOptions,
+) -> tuple[Tensor, Tensor, dict[str, Any], Tensor, Tensor]:
+    """Attenuate dominant terms in units of the configured motion budgets.
+
+    Each term is differentiated through the same decoder tape. Its centered
+    CA gradient and full latent gradient share one scale, preserving their
+    within-term relative direction. The scale floor/sqrt(floor**2+rms**2)
+    is at most one: a nearly satisfied term is never amplified. The sum is a
+    proposal direction only; the original scalar and all guards still decide
+    acceptance. One VJP per nonzero weighted term; no extra decoder forward.
+    """
+    gc, gz = torch.zeros_like(master), torch.zeros_like(latent)
+    raw_gc, raw_gz = torch.zeros_like(master), torch.zeros_like(latent)
+    terms = [(name, value) for name, value in parts.items() if weights[name] != 0 and value.requires_grad]
+    records = {}
+    for i, (name, value) in enumerate(terms):
+        ca, z = torch.autograd.grad(value, (master, latent), allow_unused=True, retain_graph=i + 1 < len(terms))
+        ca = torch.zeros_like(master) if ca is None else ca
+        z = torch.zeros_like(latent) if z is None else z
+        if not bool(torch.isfinite(ca).all() and torch.isfinite(z).all()):
+            raise FloatingPointError("Nonfinite component gradient: " + name)
+        ca = ca - ca.mean(0, keepdim=True)
+        # Normalize dimensions before comparing CA (nm) and latent coordinates.
+        ca_budget = ca * (cfg.ca_step_size / (cfg.max_ca_shift_A / 10))
+        z_budget = z * (cfg.latent_step_size / cfg.max_latent_shift)
+        rms = (ca_budget.square().mean() + z_budget.square().mean()).sqrt()
+        floor = cfg.gradient_balance_rms_floor
+        attenuation = floor / (rms.square() + floor**2).sqrt()
+        raw_gc = raw_gc + weights[name] * ca
+        raw_gz = raw_gz + weights[name] * z
+        gc = gc + weights[name] * attenuation * ca
+        gz = gz + weights[name] * attenuation * z
+        records[name] = {
+            "weight": float(weights[name]),
+            "budget_rms": float(rms),
+            "attenuation": float(attenuation),
+            "ca_norm": float(ca.norm()),
+            "latent_norm": float(z.norm()),
+        }
+    return gc, gz, {"mode": "component_soft_rms_attenuation", "vjp_calls": len(terms), "terms": records}, raw_gc, raw_gz
 
 
 def _settings() -> dict[str, Any]:
@@ -518,6 +576,12 @@ class JointCrystalController:
     ) -> tuple[dict[str, Tensor], dict[str, Any]]:
         cfg = self.options
         objective = self.terminal_objective if terminal and self.terminal_objective is not None else self.objective
+        balance = cfg.gradient_balance == "all" or (terminal and cfg.gradient_balance == "terminal")
+        if balance and (
+            not callable(getattr(objective, "component_losses", None)) or not hasattr(objective, "weights")
+        ):
+            raise TypeError("gradient_balance requires an objective with component_losses and weights")
+        component_parts = {}
         guard_geometry = cfg.geometry_quality_guard == "all" or (terminal and cfg.geometry_quality_guard == "terminal")
         # Optional measurements never enter the disabled numerical/RNG path.
         if guard_geometry:
@@ -545,7 +609,11 @@ class JointCrystalController:
                     measured[:] = [
                         measure_master_geometry(decoded, chain_length=self.spec.chain_length, gly_index=self.gly_index)
                     ]
-            loss, diagnostics = objective(state, decoded)
+            if balance and torch.is_grad_enabled():
+                loss, diagnostics, parts = objective.component_losses(state, decoded)
+                component_parts.update(parts)
+            else:
+                loss, diagnostics = objective(state, decoded)
             if loss.ndim != 0 or not bool(torch.isfinite(loss)):
                 raise FloatingPointError("Joint objective must return a finite scalar")
             diagnostics = {str(k): float(v) for k, v in diagnostics.items()}
@@ -555,7 +623,14 @@ class JointCrystalController:
 
         initial, base, energy, before = evaluate(master, latent)
         baseline_geometry = measured[0] if guard_geometry else None
-        gc, gz = torch.autograd.grad(energy, (master, latent), allow_unused=True)
+        balance_record = None
+        if balance:
+            gc, gz, balance_record, raw_gc, raw_gz = _balanced_component_gradients(
+                component_parts, objective.weights, master, latent, cfg
+            )
+            component_parts.clear()
+        else:
+            gc, gz = torch.autograd.grad(energy, (master, latent), allow_unused=True)
         gc = torch.zeros_like(master) if gc is None else gc
         gz = torch.zeros_like(latent) if gz is None else gz
         if not bool(torch.isfinite(gc).all() and torch.isfinite(gz).all()):
@@ -568,6 +643,10 @@ class JointCrystalController:
 
         dc = limited(-cfg.ca_step_size * factor * gc, cfg.max_ca_shift_A / 10)
         dz = limited(-cfg.latent_step_size * factor * gz, cfg.max_latent_shift)
+        if balance_record is not None:
+            balance_record["original_loss_directional_derivative_after_caps"] = float(
+                (raw_gc * dc).sum() + (raw_gz * dz).sum()
+            )
         baseline_energy = float(energy.detach())
         base = tuple(x.detach().clone() for x in base)
         accepted, attempts = False, []
@@ -667,7 +746,7 @@ class JointCrystalController:
                     chosen_z_shift = float(torch.linalg.vector_norm(alpha * dz, dim=-1).max())
                     after = details
                     break
-        return chosen, {
+        record = {
             "objective_phase": "terminal" if terminal else "sampling",
             "accepted": accepted,
             "before": before,
@@ -681,6 +760,9 @@ class JointCrystalController:
             "trials": attempts,
             "rng_policy": "matched decode draws, outer RNG unchanged",
         }
+        if balance_record is not None:
+            record["gradient_balance"] = balance_record
+        return chosen, record
 
 
 def validate_sampling_mode(

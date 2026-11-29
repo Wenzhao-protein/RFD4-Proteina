@@ -233,7 +233,7 @@ def test_real_ae_alpha_zero_preserves_atoms_masks_and_inputs(real_ae):
     context.report["checks"]["alpha_zero"] = {"passed": True, "max_atom_error_A": error}
 
 
-def _joint_controller_trial(real_ae, *, small_step=False, geometry=False):
+def _joint_controller_trial(real_ae, *, small_step=False, geometry=False, balance=False):
     from rfproteina.guidance.crystal.controller import JointCrystalController, JointCrystalOptions
     from rfproteina.guidance.crystal.geometry import CrystalSpec
     from rfproteina.guidance.crystal.objective import CrystalObjective, DensityField
@@ -277,6 +277,7 @@ def _joint_controller_trial(real_ae, *, small_step=False, geometry=False):
             active_steps=(0,),
             backtracks=2,
             geometry_quality_guard="all" if geometry else "off",
+            gradient_balance="all" if balance else "off",
             **({"ca_step_size": 1e-6, "latent_step_size": 1e-6} if small_step else {}),
         ),
     )
@@ -323,6 +324,13 @@ def _joint_controller_trial(real_ae, *, small_step=False, geometry=False):
         if geometry
         else ("joint_controller_small_step" if small_step else "joint_controller")
     )
+    if balance:
+        key += "_gradient_balance"
+        details = record["gradient_balance"]
+        assert details["vjp_calls"] > 1
+        assert all(0 < item["attenuation"] <= 1 for item in details["terms"].values())
+        assert np.isfinite(details["original_loss_directional_derivative_after_caps"])
+        assert controller.counters["decoder_calls"] == 2 + len(record["trials"])
     context.report["checks"][key] = {
         "passed": True,
         "counters": controller.counters,
@@ -337,6 +345,14 @@ def test_real_ae_joint_controller_bounded_trial(real_ae):
 
 def test_real_ae_joint_controller_accepts_finite_small_step(real_ae):
     _joint_controller_trial(real_ae, small_step=True)
+
+
+def test_real_ae_component_gradient_balance(real_ae):
+    _joint_controller_trial(real_ae, balance=True)
+
+
+def test_real_ae_component_gradient_balance_small_step(real_ae):
+    _joint_controller_trial(real_ae, balance=True, small_step=True)
 
 
 def test_real_ae_geometry_loss_and_per_item_guard_run_with_both_gradients(real_ae):

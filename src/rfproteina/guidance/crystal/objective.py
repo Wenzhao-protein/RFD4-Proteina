@@ -323,16 +323,31 @@ class CrystalObjective:
     def __call__(
         self, state: Mapping[str, torch.Tensor], decoded: Mapping[str, torch.Tensor]
     ) -> tuple[torch.Tensor, dict[str, float]]:
+        return self._precision_evaluate(state, decoded, return_parts=False)
+
+    def component_losses(
+        self, state: Mapping[str, torch.Tensor], decoded: Mapping[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, dict[str, float], dict[str, torch.Tensor]]:
+        """Expose unweighted differentiable terms from the same physical evaluation.
+
+        The ordinary call retains its two-value contract. This opt-in interface
+        does not decode again and does not change the scalar used for acceptance.
+        """
+        return self._precision_evaluate(state, decoded, return_parts=True)
+
+    def _precision_evaluate(
+        self, state: Mapping[str, torch.Tensor], decoded: Mapping[str, torch.Tensor], *, return_parts: bool
+    ) -> tuple[torch.Tensor, dict[str, float]] | tuple[torch.Tensor, dict[str, float], dict[str, torch.Tensor]]:
         # Crystal geometry must not be rounded by an enclosing BF16 AMP context.
         with torch.autocast(device_type=decoded["atom37_coords"].device.type, enabled=False):
             decoded = dict(decoded)
             if decoded["atom37_coords"].dtype in (torch.float16, torch.bfloat16):
                 decoded["atom37_coords"] = decoded["atom37_coords"].float()
-            return self._evaluate(state, decoded)
+            return self._evaluate(state, decoded, return_parts=return_parts)
 
     def _evaluate(
-        self, state: Mapping[str, torch.Tensor], decoded: Mapping[str, torch.Tensor]
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+        self, state: Mapping[str, torch.Tensor], decoded: Mapping[str, torch.Tensor], *, return_parts: bool = False
+    ) -> tuple[torch.Tensor, dict[str, float]] | tuple[torch.Tensor, dict[str, float], dict[str, torch.Tensor]]:
         atoms = self.spec.master_atoms(decoded)
         xyz = atoms.xyz
         zero = xyz.sum() * 0
@@ -409,4 +424,4 @@ class CrystalObjective:
         if self.periodic_repulsion_margin_A:
             info["directed_periodic_clearance_violations"] = clearance_count
             info["worst_periodic_clearance_deficit_A"] = clearance_worst
-        return total, info
+        return (total, info, parts) if return_parts else (total, info)

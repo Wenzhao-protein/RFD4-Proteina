@@ -481,3 +481,55 @@ generation:
 Sampling options and weights are unchanged by this mapping. The source receipt
 records both sets of effective options. The buffer adds no decoder/encoder
 calls, but enlarging the neighbor set can increase objective evaluation work.
+
+### Optional component gradient attenuation
+
+`options.gradient_balance` defaults to `'off'`. The ordinary path retains its
+single backward pass. `'terminal'` enables component attenuation only during
+final refinement; `'all'` also enables it at the configured active flow steps.
+`options.gradient_balance_rms_floor` is a finite positive value, default `1.0`.
+This is experimental and is not a replacement for the successful fixed-weight
+configuration or for independent crystal QC.
+
+The enabled path differentiates each nonzero weighted component from the same
+decoded ASU and exact periodic copies. For each unweighted term it centers the
+master-CA gradient and measures the RMS of scalar entries in two dimensionless
+arrays: `g_ca * ca_step_size / (max_ca_shift_A / 10)` and
+`g_latent * latent_step_size / max_latent_shift`. The two mean squares are added.
+This is a base-step scale: it excludes the schedule/final-refinement factor,
+the component weight, and the subsequent maximum-vector caps. It is not an
+observed atomic displacement or a per-atom vector RMS.
+
+Both modalities of a term share the attenuation
+`floor / sqrt(floor**2 + rms**2)`. This factor is at most one, so weak residual
+forces are never amplified. The configured component weight is applied after
+attenuation; weights therefore still matter and the final forces need not be
+equal. The combined direction then receives the existing modality step sizes,
+schedule factor and motion caps.
+
+The original weighted scalar, atom/type/mask checks, motion limits and bond
+change limits still decide acceptance. Attenuation can produce a direction
+that increases the original scalar; the line search must reject that proposal.
+No weaker acceptance objective is substituted. Logs record every component's
+gradient norms, attenuation, actual VJP count, and the original scalar's
+directional derivative after motion caps. A positive derivative is a warning
+about the proposal, not a reason to accept it.
+
+```yaml
+generation:
+  joint_crystal:
+    options:
+      gradient_balance: terminal
+      gradient_balance_rms_floor: 1.0
+```
+
+This adds one backward pass per active component, while reusing a single
+decoder forward and its tape. It can cost substantially more time and retain
+more temporary memory. Benchmark it with matched seeds and unchanged physical
+QC; no runtime or quality benefit is assumed.
+
+Keep the component definitions and units fixed when comparing settings. Scaling
+a loss by a constant and inversely scaling its weight preserves the original
+scalar but changes the unweighted RMS and therefore this proposal. The chosen
+two-modality mean-square convention is a numerical model choice, not a physical
+metric or an invariant reparameterization.
