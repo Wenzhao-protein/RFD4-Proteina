@@ -142,8 +142,15 @@ def _thresholds(kinds_a: np.ndarray, kinds_b: np.ndarray) -> np.ndarray:
     return np.maximum(threshold, typed)
 
 
-def _local_nonbonded(atoms: MasterAtoms) -> torch.Tensor:
-    """Short-range intrachain restraint, excluding 1-2/1-3/1-4 bond topology."""
+def _local_nonbonded(atoms: MasterAtoms, *, tail_topk: int | None = None) -> torch.Tensor:
+    """Intrachain restraint with unchanged topology, optionally a top-K mean.
+
+    The default retains the original sum divided by ASU chain length. The
+    optional tail uses unique unordered pairs, unlike directed periodic pairs.
+    This still excludes graph distances <=3; it is not a calibrated 1-4 term.
+    """
+    if tail_topk is not None and (type(tail_topk) is not int or tail_topk <= 0):
+        raise ValueError("tail_topk must be a positive integer")
     xyz = atoms.xyz
     pairs = cKDTree(xyz.detach().double().cpu().numpy()).query_pairs(3.23, output_type="ndarray")
     lookup = {(int(r), int(k)): i for i, (r, k) in enumerate(zip(atoms.residue, atoms.kind, strict=True))}
@@ -173,6 +180,8 @@ def _local_nonbonded(atoms: MasterAtoms) -> torch.Tensor:
     i, j = pairs.T
     d = torch.linalg.vector_norm(xyz[i] - xyz[j], dim=-1)
     threshold = torch.as_tensor(_thresholds(atoms.kind[i], atoms.kind[j]), device=d.device, dtype=d.dtype)
+    if tail_topk is not None:
+        return _topk_mean(torch.relu(threshold - d).square(), tail_topk)
     return torch.relu(threshold - d).square().sum() / len(atoms.sequence)
 
 
@@ -271,12 +280,16 @@ class CrystalObjective:
         weights: Mapping[str, float] | None = None,
         *,
         tail_topk: int = 16,
+        intrachain_tail_topk: int = 1,
         geometry_repair_pooling: str = "grouped",
     ):
         self.spec, self.density = spec, density
         if type(tail_topk) is not int or tail_topk <= 0:
             raise ValueError("tail_topk must be a positive integer")
         self.tail_topk = tail_topk
+        if type(intrachain_tail_topk) is not int or intrachain_tail_topk <= 0:
+            raise ValueError("intrachain_tail_topk must be a positive integer")
+        self.intrachain_tail_topk = intrachain_tail_topk
         if geometry_repair_pooling not in ("grouped", "pooled"):
             raise ValueError("geometry_repair_pooling must be 'grouped' or 'pooled'")
         self.geometry_repair_pooling = geometry_repair_pooling
@@ -288,6 +301,7 @@ class CrystalObjective:
             "repulsion_tail": 0.0,
             "bond_tail": 0.0,
             "geometry_repair": 0.0,
+            "intrachain_repulsion_tail": 0.0,
         }
         if weights is not None:
             if set(weights) - set(self.weights):
@@ -361,6 +375,8 @@ class CrystalObjective:
             parts["geometry_repair"] = geometry_repair_loss(
                 decoded, self.spec, self.tail_topk, pooling=self.geometry_repair_pooling
             )
+        if self.weights["intrachain_repulsion_tail"]:
+            parts["intrachain_repulsion_tail"] = _local_nonbonded(atoms, tail_topk=self.intrachain_tail_topk)
         total = sum((self.weights[k] * v for k, v in parts.items()), zero)
         info = {
             "total_loss": float(total.detach()),
@@ -371,7 +387,7 @@ class CrystalObjective:
             "directed_periodic_clashes": count,
             "worst_periodic_overlap_A": worst,
         }
-        for name in ("repulsion_tail", "bond_tail", "geometry_repair"):
+        for name in ("repulsion_tail", "bond_tail", "geometry_repair", "intrachain_repulsion_tail"):
             if name in parts:
                 info[name + "_loss"] = float(parts[name].detach())
         return total, info

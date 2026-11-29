@@ -742,6 +742,7 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
             density=density,
             weights={**objective.weights, **overrides},
             tail_topk=objective.tail_topk,
+            intrachain_tail_topk=objective.intrachain_tail_topk,
             geometry_repair_pooling=objective.geometry_repair_pooling,
         )
     controller = JointCrystalController(
@@ -767,6 +768,7 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
             "effective_terminal_weights": dict((terminal_objective or objective).weights),
             "objective_options": {
                 "tail_topk": objective.tail_topk,
+                "intrachain_tail_topk": objective.intrachain_tail_topk,
                 "geometry_repair_pooling": objective.geometry_repair_pooling,
             },
         }

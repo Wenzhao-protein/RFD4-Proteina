@@ -17,12 +17,15 @@ generation:
     terminal_weights: null
     objective_options:
       tail_topk: 16
+      intrachain_tail_topk: 1
       geometry_repair_pooling: grouped
     weights:
       # Optional emphasis on a few worst defects; both disabled by default.
       repulsion_tail: 0.0
       bond_tail: 0.0
       geometry_repair: 0.0
+      # Sparse ASU-internal collisions; same BB/actual-CB and bond exclusions.
+      intrachain_repulsion_tail: 0.0
     options:
       # null retains the original cadence and sine multiplier.
       # A list uses zero-based indices, each with multiplier 1, e.g. [10,25,40,50].

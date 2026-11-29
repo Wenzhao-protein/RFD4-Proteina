@@ -372,6 +372,24 @@ backbone radii sums (N 1.265, Cα 1.575, C 1.615, O 0.945 Å). Periodic counts a
 **directed**; inverse-related pairs are both included. Intrachain repulsion
 excludes atoms within three bonds in the backbone/CB topology.
 
+`weights.intrachain_repulsion_tail` defaults to zero. When enabled, it adds the
+mean of the largest `objective_options.intrachain_tail_topk` squared intrachain overlaps,
+using the same thresholds and exclusions as the original local restraint.
+This independent positive integer defaults to 1 (the worst pair); it does not
+change the existing `tail_topk` pooling of periodic, bond or geometry terms.
+Each unordered ASU atom pair appears once. If fewer than K candidate pairs exist,
+the mean uses all available pairs; zero overlaps in that candidate set remain.
+The enabled term performs another local neighbor search, but no extra AE call.
+It prevents dilution solely by chain length, but still permits scalar-loss
+tradeoffs and does not guarantee the worst pair improves. The existing
+`repulsion_tail` covers periodic mates and remains a separate term.
+
+To test only the terminal effect, keep this weight zero in `weights` and provide
+`terminal_weights: {intrachain_repulsion_tail: 4.0}`. This value is an example,
+not a validated recommendation. The new term still excludes 1–4 pairs and does
+not repair that coverage gap or replace bond/angle restraints. Independent ASU
+and full-periodic QC are unchanged.
+
 Contacts attract selected N/Cα/C/O partner pairs using the five closest atom
 pairs and three distinct residues on each side, toward ≤4.5 Å. A saturated
 contact loss alone is not a valid interface: repulsion is independent. Contacts

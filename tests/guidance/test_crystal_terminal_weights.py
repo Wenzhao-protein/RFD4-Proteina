@@ -32,7 +32,7 @@ def factory_config(tmp_path):
     config = {
         "spec_file": str(spec_path),
         "weights": {"density": 4.0, "repulsion_tail": 4.0, "bond_tail": 20.0},
-        "objective_options": {"tail_topk": 7, "geometry_repair_pooling": "grouped"},
+        "objective_options": {"tail_topk": 7, "intrachain_tail_topk": 2, "geometry_repair_pooling": "grouped"},
         "options": {"active_steps": [0]},
     }
     return config, model
@@ -64,8 +64,10 @@ def test_overrides_merge_effective_weights_without_mutation(tmp_path, overrides)
     assert terminal.weights["repulsion_tail"] == 4 and terminal.weights["bond_tail"] == 20
     assert terminal.spec is primary.spec and terminal.density is primary.density
     assert terminal.tail_topk == primary.tail_topk == 7
+    assert terminal.intrachain_tail_topk == primary.intrachain_tail_topk == 2
     assert terminal.geometry_repair_pooling == primary.geometry_repair_pooling == "grouped"
     source = controller.last_record
+    assert source["objective_options"]["intrachain_tail_topk"] == 2
     assert source["terminal_weight_overrides"] == overrides
     assert source["effective_sampling_weights"] == primary.weights
     assert source["effective_terminal_weights"] == terminal.weights
