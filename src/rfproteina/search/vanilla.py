@@ -300,11 +300,14 @@ class VanillaStrategy(SearchStrategy):
 
         # The full batch supplies the AE decoder's trained seq/pair features.
         # The decoder derives its masks and emits only generated tokens.
-        sample_prots = model.sample_formatting(
-            x=gen_samples,
-            ret_mode="coors37_n_aatype",
-            batch=batch,
-        )
+        if crystal_controller is not None and crystal_controller.options.final_decode_precision == "guidance":
+            sample_prots = crystal_controller.format_final_sample(gen_samples, batch)
+        else:
+            sample_prots = model.sample_formatting(
+                x=gen_samples,
+                ret_mode="coors37_n_aatype",
+                batch=batch,
+            )
 
         # Use the shared processing method to convert to atom arrays
         insertion_logits = extra_info.get("insertion_logits")  # [nsamples, n, n] or None

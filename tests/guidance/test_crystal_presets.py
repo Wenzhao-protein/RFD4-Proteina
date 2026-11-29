@@ -73,3 +73,35 @@ def test_tail_and_terminal_options_compose_without_enabling_defaults():
     assert options.final_refinement_steps == 64 and options.final_refinement_factor == 4
     assert cfg.weights.repulsion_tail == 4 and cfg.weights.bond_tail == 20
     assert cfg.objective_options.tail_topk == 8
+
+
+def test_geometry_repair_and_guard_compose_without_enabling_defaults():
+    default = compose_crystal().generation.joint_crystal
+    assert default.weights.geometry_repair == 0
+    assert default.options.geometry_quality_guard == "off"
+    assert default.objective_options.geometry_repair_pooling == "grouped"
+    cfg = compose_crystal(
+        [
+            "generation.joint_crystal.weights.geometry_repair=4",
+            "generation.joint_crystal.options.geometry_quality_guard=terminal",
+            "generation.joint_crystal.options.geometry_guard_tolerance=1e-5",
+            "generation.joint_crystal.objective_options.geometry_repair_pooling=pooled",
+        ]
+    ).generation.joint_crystal
+    options = JointCrystalOptions.from_dict(cfg.options)
+    assert cfg.weights.geometry_repair == 4
+    assert options.geometry_quality_guard == "terminal"
+    assert options.geometry_guard_tolerance == 1e-5
+    assert cfg.objective_options.geometry_repair_pooling == "pooled"
+
+
+@pytest.mark.parametrize("mode", [True, None, "on", "master"])
+def test_geometry_guard_requires_explicit_supported_phase(mode):
+    with pytest.raises(ValueError, match="geometry_quality_guard"):
+        JointCrystalOptions(geometry_quality_guard=mode)
+
+
+@pytest.mark.parametrize("epsilon", [-1, 0.01, float("nan"), float("inf"), True])
+def test_geometry_guard_tolerance_cannot_be_a_physical_relaxation(epsilon):
+    with pytest.raises(ValueError, match="geometry_guard_tolerance"):
+        JointCrystalOptions(geometry_guard_tolerance=epsilon)

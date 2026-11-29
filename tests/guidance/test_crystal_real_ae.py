@@ -142,6 +142,9 @@ def real_ae(tmp_path_factory):
                     supplied = {**extra.get("batch", batch), "sequence_logits": extra.get("sequence_logits", logits)}
                     return Proteina._format_sample_local_latents(self, state, "coors37_n_aatype", supplied)
 
+                def sample_formatting(self, *, x, ret_mode, batch):
+                    return Proteina._format_sample_local_latents(self, x, ret_mode, batch)
+
             model = NativeFormatter().eval()
             index = torch.arange(16, dtype=torch.float32)
             # Analytic helix in nanometers; these are not experimental/design coordinates.
@@ -230,7 +233,7 @@ def test_real_ae_alpha_zero_preserves_atoms_masks_and_inputs(real_ae):
     context.report["checks"]["alpha_zero"] = {"passed": True, "max_atom_error_A": error}
 
 
-def _joint_controller_trial(real_ae, *, small_step=False):
+def _joint_controller_trial(real_ae, *, small_step=False, geometry=False):
     from rfproteina.guidance.crystal.controller import JointCrystalController, JointCrystalOptions
     from rfproteina.guidance.crystal.geometry import CrystalSpec
     from rfproteina.guidance.crystal.objective import CrystalObjective, DensityField
@@ -267,12 +270,13 @@ def _joint_controller_trial(real_ae, *, small_step=False):
 
     controller = JointCrystalController(
         spec,
-        CrystalObjective(spec, density=density),
+        CrystalObjective(spec, density=density, weights={"geometry_repair": 4.0} if geometry else None),
         decode,
         context.model,
         options=JointCrystalOptions(
             active_steps=(0,),
             backtracks=2,
+            geometry_quality_guard="all" if geometry else "off",
             **({"ca_step_size": 1e-6, "latent_step_size": 1e-6} if small_step else {}),
         ),
     )
@@ -302,14 +306,24 @@ def _joint_controller_trial(real_ae, *, small_step=False):
     assert all(bool(torch.isfinite(value).all()) for value in result.values())
     if record["accepted"]:
         assert all(record["trials"][-1]["guards"].values())
-    if small_step:
+    if small_step and not geometry:
         assert record["accepted"]
         assert controller.counters["nonzero_updates"] == 1
         assert record["max_ca_shift_A"] > 0 and record["max_latent_shift"] > 0
         assert record["trials"][-1]["max_atom_shift_A"] > 0
         assert record["trials"][-1]["loss"] < record["baseline_loss"]
         assert not torch.equal(result["local_latents"], context.state["local_latents"])
-    context.report["checks"]["joint_controller_small_step" if small_step else "joint_controller"] = {
+    if geometry:
+        assert "geometry_repair_loss" in record["before"]
+        assert record["before"]["geometry_repair_loss"] > 0
+        assert all("master_geometry_nonworsening" in trial["guards"] for trial in record["trials"])
+        assert all(trial["master_geometry_comparison"] is not None for trial in record["trials"])
+    key = (
+        "joint_controller_geometry"
+        if geometry
+        else ("joint_controller_small_step" if small_step else "joint_controller")
+    )
+    context.report["checks"][key] = {
         "passed": True,
         "counters": controller.counters,
         "record": record,
@@ -323,3 +337,50 @@ def test_real_ae_joint_controller_bounded_trial(real_ae):
 
 def test_real_ae_joint_controller_accepts_finite_small_step(real_ae):
     _joint_controller_trial(real_ae, small_step=True)
+
+
+def test_real_ae_geometry_loss_and_per_item_guard_run_with_both_gradients(real_ae):
+    _joint_controller_trial(real_ae, small_step=True, geometry=True)
+
+
+def test_real_ae_guidance_precision_export_preserves_actual_formatter_outputs(real_ae):
+    from test_crystal_controller import make_spec
+
+    from rfproteina.guidance.crystal.controller import (
+        JointCrystalController,
+        JointCrystalOptions,
+        _settings,
+        proposal_precision,
+    )
+
+    context = real_ae
+    supplied = {**context.batch, "sequence_logits": context.logits}
+    controller = JointCrystalController(
+        make_spec(length=16),
+        lambda *args: None,
+        lambda *args: None,
+        context.model,
+        options=JointCrystalOptions(final_decode_precision="guidance"),
+    )
+    original = {key: value.clone() for key, value in context.state.items()}
+    with proposal_precision(context.model), torch.inference_mode(False):
+        reference = context.model.decode(context.state, {"batch": context.batch, "sequence_logits": context.logits})
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
+        precision = _settings()
+        actual = controller.format_final_sample(context.state, supplied)
+        assert _settings() == precision
+    assert actual.keys() == reference.keys()
+    for key in ("residue_type", "atom_mask", "padding_mask"):
+        assert torch.equal(actual[key], reference[key])
+    error = float((actual["coors"] - reference["coors"]).abs().max())
+    assert error <= 1e-5
+    assert all(torch.equal(original[key], context.state[key]) for key in original)
+    assert not actual["coors"].requires_grad
+    context.report["checks"]["guidance_precision_export"] = {
+        "passed": True,
+        "max_coordinate_difference_A": error,
+        "mask_and_type_exact": True,
+        "input_unchanged": True,
+        "precision_receipt": controller.last_record["precision"],
+        "scope": "Real AE on synthetic32 tokens; this does not establish1200-token GPU equality",
+    }

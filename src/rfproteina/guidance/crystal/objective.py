@@ -233,6 +233,34 @@ def bond_tail_loss(decoded: Mapping[str, torch.Tensor], spec: CrystalSpec, count
     return _topk_mean(torch.cat(violations), count)
 
 
+def geometry_repair_loss(
+    decoded: Mapping[str, torch.Tensor], spec: CrystalSpec, count: int, *, pooling: str = "grouped"
+) -> torch.Tensor:
+    """Worst normalized master bond/angle/plane/chirality interval errors.
+
+    This optional term includes O-C-N and oxygen-inclusive carbonyl planarity.
+    It supplements, rather than redefines, the original local geometry loss.
+    The declared scales are optimizer choices, not independent QC thresholds.
+    """
+    from .chemistry import measure_master_geometry
+
+    geometry = measure_master_geometry(decoded, chain_length=spec.chain_length, gly_index=spec.gly_index)
+    if pooling == "pooled":
+        return _topk_mean(torch.cat([series.penalty for series in geometry.families.values()]), count)
+    if pooling != "grouped":
+        raise ValueError("geometry_repair_pooling must be 'grouped' or 'pooled'")
+    # A large bond deficit must not remove every angle/plane/chirality term
+    # from the gradient. Equal group weights are explicit modeling choices.
+    groups = {}
+    for series in geometry.families.values():
+        if series.penalty.numel():
+            groups.setdefault(series.group, []).append(series.penalty)
+    return sum(
+        (_topk_mean(torch.cat(values), count) for values in groups.values()),
+        decoded["atom37_coords"][0, : spec.chain_length, 1].sum() * 0,
+    )
+
+
 class CrystalObjective:
     """One scalar evaluated on one physical master and its exact neighbours."""
 
@@ -243,11 +271,15 @@ class CrystalObjective:
         weights: Mapping[str, float] | None = None,
         *,
         tail_topk: int = 16,
+        geometry_repair_pooling: str = "grouped",
     ):
         self.spec, self.density = spec, density
         if type(tail_topk) is not int or tail_topk <= 0:
             raise ValueError("tail_topk must be a positive integer")
         self.tail_topk = tail_topk
+        if geometry_repair_pooling not in ("grouped", "pooled"):
+            raise ValueError("geometry_repair_pooling must be 'grouped' or 'pooled'")
+        self.geometry_repair_pooling = geometry_repair_pooling
         self.weights = {
             "density": 1.0,
             "repulsion": 1.0,
@@ -255,6 +287,7 @@ class CrystalObjective:
             "local_geometry": 1.0,
             "repulsion_tail": 0.0,
             "bond_tail": 0.0,
+            "geometry_repair": 0.0,
         }
         if weights is not None:
             if set(weights) - set(self.weights):
@@ -324,6 +357,10 @@ class CrystalObjective:
             parts["repulsion_tail"] = _topk_mean(torch.cat(tail_pairs), self.tail_topk) if tail_pairs else zero
         if self.weights["bond_tail"]:
             parts["bond_tail"] = bond_tail_loss(decoded, self.spec, self.tail_topk)
+        if self.weights["geometry_repair"]:
+            parts["geometry_repair"] = geometry_repair_loss(
+                decoded, self.spec, self.tail_topk, pooling=self.geometry_repair_pooling
+            )
         total = sum((self.weights[k] * v for k, v in parts.items()), zero)
         info = {
             "total_loss": float(total.detach()),
@@ -334,7 +371,7 @@ class CrystalObjective:
             "directed_periodic_clashes": count,
             "worst_periodic_overlap_A": worst,
         }
-        for name in ("repulsion_tail", "bond_tail"):
+        for name in ("repulsion_tail", "bond_tail", "geometry_repair"):
             if name in parts:
                 info[name + "_loss"] = float(parts[name].detach())
         return total, info

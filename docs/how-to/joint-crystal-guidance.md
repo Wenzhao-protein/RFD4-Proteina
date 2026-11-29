@@ -228,6 +228,83 @@ sampling and `final_refinement` records, their before/after loss components,
 achieved movement, and the frame limiting the bond-change guard. Iteration
 counts alone are not a measure of structural repair. A per-update CA cap of
 0.05 Å may require many accepted updates to resolve an Å-scale crossing.
+
+### Matching the exported decode to proposal precision
+
+`generation.joint_crystal.options.final_decode_precision` defaults to `native`.
+The default retains the original final formatter and its caller's precision.
+Set it to `guidance` to run the final atom decoder with the same FP32, highest
+matmul precision, and math-SDPA policy used to evaluate joint proposals. The
+flow trajectory, final CA/latent state, sequence logits, and crystal transforms
+are unchanged. This only changes how that final state is decoded for export.
+No gradient tape or re-encoding is introduced, and caller precision settings
+are restored even if decoding fails. A `final_decode` log records the actual
+state and output dtypes and the precision receipt. This mode requires FP32 final
+CA and latent tensors and rejects other dtypes instead of silently casting them.
+
+This option addresses an evaluation/export mismatch: a candidate accepted under
+FP32 can acquire different atom coordinates when decoded again under mixed
+precision. Matching policies does not repair an already invalid latent state,
+guarantee a fold, or make native context chains exact crystal copies. Matching
+policies alone is not proof that the exported atoms equal a previous accepted
+proposal: final-state casting, atom-presence decisions, and formatting still
+need direct checks on actual outputs. Physical
+crystal QC must still expand the exported master ASU's whole atoms independently.
+
+### Optional expanded local geometry term and itemwise guard
+
+`generation.joint_crystal.weights.geometry_repair` defaults to `0`. When positive,
+it adds the sum of four group penalties on the decoded master. Each group uses
+the mean of its largest `tail_topk` dimensionless squared interval errors.
+Groups are bonds, angles, planes, and chirality; an empty group contributes zero.
+It covers four bond families, five backbone angles
+(including O–C–N), oxygen-inclusive carbonyl planarity, peptide omega planarity,
+and actual non-Gly CB handedness. Each error is divided by its declared scale
+before squaring: 0.08 Å for bonds, 20 degrees for angles, sin(20 degrees) for
+plane deviations, and 0.05 for the normalized chirality triple product. This
+avoids numerically comparing degrees directly with Angstroms. Degenerate vectors
+or planes have explicit invalid flags and a soft degeneracy penalty. These are explicit optimization
+choices, not calibrated energies or Backbone Sanity acceptance thresholds.
+They do not cover every chemical degree of freedom or certify a protein fold.
+`objective_options.geometry_repair_pooling=grouped` is the default. The optional
+`pooled` alternative selects one global top-K across all measurements; large bond
+errors can then displace every angle from the repair gradient. Grouping avoids
+that omission but does not make all four groups have equal gradients. This option
+has no effect while `weights.geometry_repair=0`.
+
+The opt-in `generation.joint_crystal.options.geometry_quality_guard` accepts
+`off` (default), `terminal` (only final refinement), or `all` (also the selected
+sampling steps). For each master bond, angle, plane and actual-CB chirality
+measurement, define its error as distance outside the declared valid interval.
+A candidate must not increase **any individual error**. Improvement of one item
+cannot compensate for worsening another. Undefined old or new geometry fails
+closed. The existing full-context atom-motion, bond-change, mask and type guards
+still apply; this option does not remove them or make bad baseline geometry pass.
+
+`geometry_guard_tolerance` is a normalized numerical tolerance, default `1e-5`
+and constrained to `[0, 1e-4]`. For a bond, the default is 0.0000008 Å; for an
+angle it is 0.0002 degrees. It permits floating-point noise, not a change to
+physical QC. Trial logs identify failing families and up to five failed residue
+indices per family, with old/new values and interval errors. All comparisons
+use every item, regardless of how many are shown in the log. A guard may reject
+every proposed step: that is a measured optimization failure, not evidence that
+the initial structure is sound. The soft repair term supplies a direction; the
+guard itself does not solve the constrained optimization problem.
+
+For example, the following enables an experimental repair and terminal guard:
+
+```bash
+generation.joint_crystal.weights.geometry_repair=0.25 \
+generation.joint_crystal.objective_options.geometry_repair_pooling=grouped \
+generation.joint_crystal.options.geometry_quality_guard=terminal \
+generation.joint_crystal.options.geometry_guard_tolerance=1e-5
+```
+
+This uses the same master and exact periodic atom copies as the other losses.
+Context-chain geometry is excluded from the new master measurements; all-frame
+motion protection remains active. Compare an otherwise identical run with both
+new features disabled. Validate the independently exported final structure,
+not only the precision-controlled proposal decodes or their loss values.
 Validate the final decoded ASU and exact full-crystal copies independently,
 including contact connectivity: eliminating overlaps by separating interfaces
 does not produce a connected crystal. Default weights of zero and zero terminal

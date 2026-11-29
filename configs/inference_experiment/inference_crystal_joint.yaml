@@ -15,10 +15,12 @@ generation:
     density_file: null
     objective_options:
       tail_topk: 16
+      geometry_repair_pooling: grouped
     weights:
       # Optional emphasis on a few worst defects; both disabled by default.
       repulsion_tail: 0.0
       bond_tail: 0.0
+      geometry_repair: 0.0
     options:
       # null retains the original cadence and sine multiplier.
       # A list uses zero-based indices, each with multiplier 1, e.g. [10,25,40,50].
@@ -29,3 +31,9 @@ generation:
       # Additional guarded CA/latent updates on the final integrated state.
       final_refinement_steps: 0
       final_refinement_factor: 1.0
+      # Optional per-item master geometry guard: off, terminal, or all.
+      geometry_quality_guard: 'off'
+      geometry_guard_tolerance: 1.0e-5
+      # Opt in to the same FP32/SDPA policy for final export as joint proposals.
+      # native preserves the caller's original precision (e.g. bf16-mixed).
+      final_decode_precision: native

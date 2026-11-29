@@ -43,8 +43,21 @@ class JointCrystalOptions:
     ca_projection: str = "master"
     final_refinement_steps: int = 0
     final_refinement_factor: float = 1.0
+    geometry_quality_guard: str = "off"
+    geometry_guard_tolerance: float = 1e-5
+    final_decode_precision: str = "native"
 
     def __post_init__(self):
+        if self.final_decode_precision not in ("native", "guidance"):
+            raise ValueError("final_decode_precision must be 'native' or 'guidance'")
+        if self.geometry_quality_guard not in ("off", "terminal", "all"):
+            raise ValueError("geometry_quality_guard must be 'off', 'terminal', or 'all'")
+        if (
+            isinstance(self.geometry_guard_tolerance, bool)
+            or not math.isfinite(self.geometry_guard_tolerance)
+            or not 0 <= self.geometry_guard_tolerance <= 1e-4
+        ):
+            raise ValueError("geometry_guard_tolerance must be a finite normalized tolerance in [0, 1e-4]")
         if not isinstance(self.ca_projection, str) or self.ca_projection not in ("master", "consensus"):
             raise ValueError("ca_projection must be 'master' or 'consensus'")
         if self.active_steps is not None:
@@ -368,7 +381,11 @@ class JointCrystalController:
                 calls_before = self.counters["decoder_calls"]
                 with proposal_precision(self.model) as precision, torch.inference_mode(False), torch.enable_grad():
                     overrides, record = self._propose(
-                        current, batch, self._final_sequence_logits, self.options.final_refinement_factor
+                        current,
+                        batch,
+                        self._final_sequence_logits,
+                        self.options.final_refinement_factor,
+                        terminal=True,
                     )
                 # A rejected package must not even replace coordinates with a
                 # numerically reprojected baseline. No flow integration follows.
@@ -415,6 +432,40 @@ class JointCrystalController:
         self._record(final_record)
         return current
 
+    def format_final_sample(self, state: Mapping[str, Tensor], batch: Any) -> dict[str, Tensor]:
+        """Decode the exported sample with the optimizer's precision policy.
+
+        The native/default path does not call this method. No model weights,
+        coordinates, sequence conditions, or random draws are reused from a
+        proposal: this formats the actual final state supplied by the sampler.
+        The surrounding inference/no-grad mode is retained; no gradient tape
+        or extra optimization step is created.
+        """
+        if self.options.final_decode_precision != "guidance":
+            raise ValueError("format_final_sample requires final_decode_precision='guidance'")
+        if any(state[name].dtype != torch.float32 for name in ("bb_ca", "local_latents")):
+            raise ValueError(
+                "Guidance-precision export requires FP32 final CA/latent states; implicit casting is forbidden"
+            )
+        with proposal_precision(self.model) as precision, torch.no_grad():
+            result = self.model.sample_formatting(
+                x=state,
+                ret_mode="coors37_n_aatype",
+                batch=batch,
+            )
+        self._record(
+            {
+                "event": "final_decode",
+                "precision_policy": "guidance",
+                "precision": precision,
+                "state_dtypes": {key: str(value.dtype) for key, value in state.items() if isinstance(value, Tensor)},
+                "coordinate_dtype": str(result["coors"].dtype),
+                "decoder_calls": 1,
+                "native_context_chains_are_exact_copies": False,
+            }
+        )
+        return result
+
     def update(
         self,
         clean: Mapping[str, Tensor],
@@ -459,9 +510,15 @@ class JointCrystalController:
         return overrides
 
     def _propose(
-        self, clean: Mapping[str, Tensor], batch: Any, logits: Tensor | None, factor: float
+        self, clean: Mapping[str, Tensor], batch: Any, logits: Tensor | None, factor: float, *, terminal: bool = False
     ) -> tuple[dict[str, Tensor], dict[str, Any]]:
         cfg = self.options
+        guard_geometry = cfg.geometry_quality_guard == "all" or (terminal and cfg.geometry_quality_guard == "terminal")
+        # Optional measurements never enter the disabled numerical/RNG path.
+        if guard_geometry:
+            from .chemistry import compare_geometry, measure_master_geometry
+
+        measured = []
         ordinary = _ordinary_copy({"clean": clean, "batch": batch, "sequence_logits": logits})
         source = ordinary["clean"]
         master = self._clean_master_ca(source["bb_ca"]).float().requires_grad_(True)
@@ -478,6 +535,11 @@ class JointCrystalController:
                 )
             self.counters["decoder_calls"] += 1
             view = _guard_view(decoded, self.spec.chain_length, self.spec.frame_count, self.gly_index)
+            if guard_geometry:
+                with torch.no_grad():
+                    measured[:] = [
+                        measure_master_geometry(decoded, chain_length=self.spec.chain_length, gly_index=self.gly_index)
+                    ]
             loss, diagnostics = self.objective(state, decoded)
             if loss.ndim != 0 or not bool(torch.isfinite(loss)):
                 raise FloatingPointError("Joint objective must return a finite scalar")
@@ -487,6 +549,7 @@ class JointCrystalController:
             return state, view, loss, diagnostics
 
         initial, base, energy, before = evaluate(master, latent)
+        baseline_geometry = measured[0] if guard_geometry else None
         gc, gz = torch.autograd.grad(energy, (master, latent), allow_unused=True)
         gc = torch.zeros_like(master) if gc is None else gc
         gz = torch.zeros_like(latent) if gz is None else gz
@@ -540,6 +603,45 @@ class JointCrystalController:
                     "atom_motion": atom_shift <= cfg.max_atom_shift_A,
                     "bond_change": bond_change <= cfg.max_bond_change_A,
                 }
+                geometry_details = None
+                if guard_geometry:
+                    # Masks/types must agree before comparing stable residue IDs.
+                    guards["master_geometry_nonworsening"] = False
+                    if same:
+                        comparison = compare_geometry(
+                            baseline_geometry, measured[0], normalized_tolerance=cfg.geometry_guard_tolerance
+                        )
+                        guards["master_geometry_nonworsening"] = comparison.passed
+                        geometry_details = {}
+                        for name, old in baseline_geometry.families.items():
+                            new = measured[0].families[name]
+                            delta = (new.violation - old.violation) / old.scale
+                            bad = ~comparison.nonworsening[name]
+                            # Each identity remains independent; these summaries
+                            # explain a decision, but never replace the itemwise guard.
+                            ids = torch.nonzero(bad, as_tuple=False).flatten()
+                            worst = ids[delta[ids].argsort(descending=True)[:5]]
+                            geometry_details[name] = {
+                                "unit": old.unit,
+                                "scale": old.scale,
+                                "lower": old.lower,
+                                "upper": old.upper,
+                                "failed_items": int(bad.sum()),
+                                "old_degenerate": int(old.degenerate.sum()),
+                                "new_degenerate": int(new.degenerate.sum()),
+                                "max_normalized_increase": float(delta.max()) if delta.numel() else 0.0,
+                                "worst_failed_items": [
+                                    {
+                                        "residue_index": int(old.residue_index[i]),
+                                        "next_residue_involved": old.next_residue_involved,
+                                        "old_value": float(old.values[i]),
+                                        "new_value": float(new.values[i]),
+                                        "old_violation": float(old.violation[i]),
+                                        "new_violation": float(new.violation[i]),
+                                    }
+                                    for i in worst
+                                ],
+                            }
                 attempts.append(
                     {
                         "alpha": alpha,
@@ -551,6 +653,8 @@ class JointCrystalController:
                         "max_bond_change_frame": bond_frame,
                     }
                 )
+                if guard_geometry:
+                    attempts[-1]["master_geometry_comparison"] = geometry_details
                 if all(guards.values()):
                     accepted = True
                     chosen = {name: value.detach().to(clean[name].dtype) for name, value in candidate.items()}
@@ -632,7 +736,10 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
             "density_file": str(density_path) if density_path else None,
             "density_sha256": hashlib.sha256(density_path.read_bytes()).hexdigest() if density_path else None,
             "weights": dict(values.get("weights") or {}),
-            "objective_options": {"tail_topk": objective.tail_topk},
+            "objective_options": {
+                "tail_topk": objective.tail_topk,
+                "geometry_repair_pooling": objective.geometry_repair_pooling,
+            },
         }
     )
     return controller
