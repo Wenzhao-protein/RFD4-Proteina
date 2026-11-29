@@ -444,3 +444,40 @@ a full 1200-token diffusion trajectory or measure crystal-design pass rates.
 
 See the [validation record](joint-crystal-validation.md) for the measured results,
 the test environment, and the remaining checks before campaign use.
+
+### Optional periodic separation buffer
+
+`objective_options.periodic_repulsion_margin_A` defaults to `0.0`. A positive,
+finite margin adds that many Angstrom to the optimization targets for periodic
+repulsion and its tail, and extends the neighbor search by the same amount.
+It leaves the intrachain terms and the thresholds used to report
+`directed_periodic_clashes` / `worst_periodic_overlap_A` unchanged. Separate
+clearance diagnostics describe violations of the buffered targets. These are
+optimization restraints, not a force field or a guarantee of collision-free
+packing. Independent crystal QC must still use its original criteria.
+
+A squared hinge has zero derivative at its target separation. With competing
+attraction, a small overlap can remain despite an improved scalar loss. A
+positive margin allows repulsion to act before the diagnostic boundary is
+crossed. The appropriate margin and relative weights require paired testing;
+`0.1` Angstrom is an experimental example, not a validated default.
+
+`terminal_objective_options` defaults to `null`. Like `terminal_weights`, an
+explicit mapping overrides only the named options at final refinement. Valid
+keys are `tail_topk`, `intrachain_tail_topk`, `geometry_repair_pooling`, and
+`periodic_repulsion_margin_A`. It cannot change the density field, cell,
+frames or input atoms. For example:
+
+```yaml
+generation:
+  joint_crystal:
+    terminal_weights:
+      density: 0.0
+      contact: 1.0
+    terminal_objective_options:
+      periodic_repulsion_margin_A: 0.1
+```
+
+Sampling options and weights are unchanged by this mapping. The source receipt
+records both sets of effective options. The buffer adds no decoder/encoder
+calls, but enlarging the neighbor set can increase objective evaluation work.

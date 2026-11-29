@@ -9,6 +9,7 @@ physical energy per cell). Density is soft; it does not veto solvent occupancy.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -281,6 +282,7 @@ class CrystalObjective:
         *,
         tail_topk: int = 16,
         intrachain_tail_topk: int = 1,
+        periodic_repulsion_margin_A: float = 0.0,
         geometry_repair_pooling: str = "grouped",
     ):
         self.spec, self.density = spec, density
@@ -290,6 +292,14 @@ class CrystalObjective:
         if type(intrachain_tail_topk) is not int or intrachain_tail_topk <= 0:
             raise ValueError("intrachain_tail_topk must be a positive integer")
         self.intrachain_tail_topk = intrachain_tail_topk
+        if (
+            isinstance(periodic_repulsion_margin_A, bool)
+            or not isinstance(periodic_repulsion_margin_A, Real)
+            or not np.isfinite(periodic_repulsion_margin_A)
+            or periodic_repulsion_margin_A < 0
+        ):
+            raise ValueError("periodic_repulsion_margin_A must be a finite nonnegative number")
+        self.periodic_repulsion_margin_A = float(periodic_repulsion_margin_A)
         if geometry_repair_pooling not in ("grouped", "pooled"):
             raise ValueError("geometry_repair_pooling must be 'grouped' or 'pooled'")
         self.geometry_repair_pooling = geometry_repair_pooling
@@ -327,18 +337,24 @@ class CrystalObjective:
         xyz = atoms.xyz
         zero = xyz.sum() * 0
         repulsion, count, worst = zero, 0, 0.0
+        clearance_count, clearance_worst = 0, 0.0
         tail_pairs = []
-        for pairs in self.spec.periodic_pairs(xyz, 3.23):
+        for pairs in self.spec.periodic_pairs(xyz, 3.23 + self.periodic_repulsion_margin_A):
             distance = pair_distances(xyz, pairs)
             threshold = torch.as_tensor(
                 _thresholds(atoms.kind[pairs.i], atoms.kind[pairs.j]), device=xyz.device, dtype=xyz.dtype
             )
             overlap = torch.relu(threshold - distance)
-            repulsion = repulsion + overlap.square().sum() / self.spec.chain_length
+            penalty = overlap
+            if self.periodic_repulsion_margin_A:
+                penalty = torch.relu(threshold + self.periodic_repulsion_margin_A - distance)
+                clearance_count += int((penalty.detach() > 0).sum())
+                clearance_worst = max(clearance_worst, float(penalty.detach().max()))
+            repulsion = repulsion + penalty.square().sum() / self.spec.chain_length
             if self.weights["repulsion_tail"]:
                 # Per-image top K suffices for the global top K, keeping memory
                 # bounded without changing the directed periodic-pair convention.
-                tail_pairs.append(overlap.square().topk(min(self.tail_topk, len(overlap))).values)
+                tail_pairs.append(penalty.square().topk(min(self.tail_topk, len(penalty))).values)
             count += int((overlap.detach() > 0).sum())
             worst = max(worst, float(overlap.detach().max()))
         contact = zero
@@ -390,4 +406,7 @@ class CrystalObjective:
         for name in ("repulsion_tail", "bond_tail", "geometry_repair", "intrachain_repulsion_tail"):
             if name in parts:
                 info[name + "_loss"] = float(parts[name].detach())
+        if self.periodic_repulsion_margin_A:
+            info["directed_periodic_clearance_violations"] = clearance_count
+            info["worst_periodic_clearance_deficit_A"] = clearance_worst
         return total, info

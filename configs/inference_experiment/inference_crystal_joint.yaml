@@ -15,9 +15,13 @@ generation:
     density_file: null
     # null reuses sampling weights. A mapping overrides only named final-stage weights.
     terminal_weights: null
+    # null also preserves sampling objective options at the terminal stage.
+    terminal_objective_options: null
     objective_options:
       tail_topk: 16
       intrachain_tail_topk: 1
+      # Extra separation for optimization only; diagnostic clash thresholds stay fixed.
+      periodic_repulsion_margin_A: 0.0
       geometry_repair_pooling: grouped
     weights:
       # Optional emphasis on a few worst defects; both disabled by default.

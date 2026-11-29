@@ -711,7 +711,15 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
     from rfproteina.guidance.crystal.objective import CrystalObjective, DensityField
 
     values = dict(config)
-    unknown = set(values) - {"spec_file", "density_file", "weights", "terminal_weights", "options", "objective_options"}
+    unknown = set(values) - {
+        "spec_file",
+        "density_file",
+        "weights",
+        "terminal_weights",
+        "options",
+        "objective_options",
+        "terminal_objective_options",
+    }
     if unknown:
         raise ValueError(f"Unknown joint_crystal configuration keys: {sorted(unknown)}")
     spec_path = Path(values["spec_file"]).expanduser().resolve(strict=True)
@@ -727,6 +735,13 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
         **dict(values.get("objective_options") or {}),
     )
     overrides = values.get("terminal_weights")
+    option_overrides = values.get("terminal_objective_options")
+    objective_options = {
+        "tail_topk": objective.tail_topk,
+        "intrachain_tail_topk": objective.intrachain_tail_topk,
+        "geometry_repair_pooling": objective.geometry_repair_pooling,
+        "periodic_repulsion_margin_A": objective.periodic_repulsion_margin_A,
+    }
     terminal_objective = None
     if overrides is not None:
         if not isinstance(overrides, Mapping):
@@ -737,13 +752,17 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
             isinstance(w, bool) or not isinstance(w, Real) or not math.isfinite(w) or w < 0 for w in overrides.values()
         ):
             raise ValueError("Terminal weights must be finite nonnegative numbers, excluding booleans")
+    if option_overrides is not None:
+        if not isinstance(option_overrides, Mapping):
+            raise TypeError("terminal_objective_options must be an option mapping or null")
+        if set(option_overrides) - set(objective_options):
+            raise ValueError("Unknown terminal objective option")
+    if overrides is not None or option_overrides is not None:
         terminal_objective = CrystalObjective(
             spec,
             density=density,
-            weights={**objective.weights, **overrides},
-            tail_topk=objective.tail_topk,
-            intrachain_tail_topk=objective.intrachain_tail_topk,
-            geometry_repair_pooling=objective.geometry_repair_pooling,
+            weights={**objective.weights, **(overrides or {})},
+            **{**objective_options, **(option_overrides or {})},
         )
     controller = JointCrystalController(
         spec,
@@ -766,10 +785,10 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
             "terminal_objective_reuses_sampling": terminal_objective is None,
             "effective_sampling_weights": dict(objective.weights),
             "effective_terminal_weights": dict((terminal_objective or objective).weights),
-            "objective_options": {
-                "tail_topk": objective.tail_topk,
-                "intrachain_tail_topk": objective.intrachain_tail_topk,
-                "geometry_repair_pooling": objective.geometry_repair_pooling,
+            "objective_options": objective_options,
+            "terminal_objective_option_overrides": None if option_overrides is None else dict(option_overrides),
+            "effective_terminal_objective_options": {
+                name: getattr(terminal_objective or objective, name) for name in objective_options
             },
         }
     )
