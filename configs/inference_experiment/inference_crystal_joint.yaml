@@ -13,6 +13,8 @@ generation:
   joint_crystal:
     spec_file: ???
     density_file: null
+    # null reuses sampling weights. A mapping overrides only named final-stage weights.
+    terminal_weights: null
     objective_options:
       tail_topk: 16
       geometry_repair_pooling: grouped

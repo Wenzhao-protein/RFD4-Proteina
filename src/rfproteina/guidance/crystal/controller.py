@@ -14,6 +14,7 @@ import math
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
+from numbers import Real
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -262,10 +263,13 @@ class JointCrystalController:
         model: torch.nn.Module,
         options: JointCrystalOptions | None = None,
         log_path: str | Path | None = None,
+        *,
+        terminal_objective: Callable | None = None,
     ):
         from rfproteina.encoding import UNIFIED_ATOM37_ENCODING
 
         self.spec, self.objective, self.decode_fn, self.model = spec, objective, decode_fn, model
+        self.terminal_objective = terminal_objective
         self.options = options or JointCrystalOptions()
         self.gly_index = int(UNIFIED_ATOM37_ENCODING.token_to_idx["GLY"])
         if getattr(spec, "gly_index", self.gly_index) != self.gly_index:
@@ -513,6 +517,7 @@ class JointCrystalController:
         self, clean: Mapping[str, Tensor], batch: Any, logits: Tensor | None, factor: float, *, terminal: bool = False
     ) -> tuple[dict[str, Tensor], dict[str, Any]]:
         cfg = self.options
+        objective = self.terminal_objective if terminal and self.terminal_objective is not None else self.objective
         guard_geometry = cfg.geometry_quality_guard == "all" or (terminal and cfg.geometry_quality_guard == "terminal")
         # Optional measurements never enter the disabled numerical/RNG path.
         if guard_geometry:
@@ -540,7 +545,7 @@ class JointCrystalController:
                     measured[:] = [
                         measure_master_geometry(decoded, chain_length=self.spec.chain_length, gly_index=self.gly_index)
                     ]
-            loss, diagnostics = self.objective(state, decoded)
+            loss, diagnostics = objective(state, decoded)
             if loss.ndim != 0 or not bool(torch.isfinite(loss)):
                 raise FloatingPointError("Joint objective must return a finite scalar")
             diagnostics = {str(k): float(v) for k, v in diagnostics.items()}
@@ -663,6 +668,7 @@ class JointCrystalController:
                     after = details
                     break
         return chosen, {
+            "objective_phase": "terminal" if terminal else "sampling",
             "accepted": accepted,
             "before": before,
             "after": after,
@@ -705,7 +711,7 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
     from rfproteina.guidance.crystal.objective import CrystalObjective, DensityField
 
     values = dict(config)
-    unknown = set(values) - {"spec_file", "density_file", "weights", "options", "objective_options"}
+    unknown = set(values) - {"spec_file", "density_file", "weights", "terminal_weights", "options", "objective_options"}
     if unknown:
         raise ValueError(f"Unknown joint_crystal configuration keys: {sorted(unknown)}")
     spec_path = Path(values["spec_file"]).expanduser().resolve(strict=True)
@@ -720,6 +726,24 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
         weights=dict(values.get("weights") or {}),
         **dict(values.get("objective_options") or {}),
     )
+    overrides = values.get("terminal_weights")
+    terminal_objective = None
+    if overrides is not None:
+        if not isinstance(overrides, Mapping):
+            raise TypeError("terminal_weights must be a weight mapping or null")
+        if set(overrides) - set(objective.weights):
+            raise ValueError("Unknown terminal objective weight")
+        if any(
+            isinstance(w, bool) or not isinstance(w, Real) or not math.isfinite(w) or w < 0 for w in overrides.values()
+        ):
+            raise ValueError("Terminal weights must be finite nonnegative numbers, excluding booleans")
+        terminal_objective = CrystalObjective(
+            spec,
+            density=density,
+            weights={**objective.weights, **overrides},
+            tail_topk=objective.tail_topk,
+            geometry_repair_pooling=objective.geometry_repair_pooling,
+        )
     controller = JointCrystalController(
         spec,
         objective,
@@ -727,6 +751,7 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
         model,
         options=JointCrystalOptions.from_dict(values.get("options")),
         log_path=Path(output_directory) / "joint_crystal.jsonl",
+        terminal_objective=terminal_objective,
     )
     controller._record(
         {
@@ -736,6 +761,10 @@ def build_controller(config: Mapping[str, Any], model: Any, output_directory: st
             "density_file": str(density_path) if density_path else None,
             "density_sha256": hashlib.sha256(density_path.read_bytes()).hexdigest() if density_path else None,
             "weights": dict(values.get("weights") or {}),
+            "terminal_weight_overrides": None if overrides is None else dict(overrides),
+            "terminal_objective_reuses_sampling": terminal_objective is None,
+            "effective_sampling_weights": dict(objective.weights),
+            "effective_terminal_weights": dict((terminal_objective or objective).weights),
             "objective_options": {
                 "tail_topk": objective.tail_topk,
                 "geometry_repair_pooling": objective.geometry_repair_pooling,

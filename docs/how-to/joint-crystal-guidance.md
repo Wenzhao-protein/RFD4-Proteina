@@ -229,6 +229,34 @@ achieved movement, and the frame limiting the bond-change guard. Iteration
 counts alone are not a measure of structural repair. A per-update CA cap of
 0.05 Å may require many accepted updates to resolve an Å-scale crossing.
 
+### Separate final-stage weights
+
+`generation.joint_crystal.terminal_weights` defaults to `null`, which reuses the
+sampling objective without changing its arithmetic or decoder calls. An optional
+mapping overrides only the named weights during final refinement. All omitted
+values inherit the **effective sampling weights**, including user overrides;
+the density field, crystal specification, pooling and `tail_topk` stay the same.
+Early sampling never uses the terminal mapping. With zero final iterations the
+mapping has no numerical effect.
+
+For example, to test local chemistry repair after the flow trajectory is fixed:
+
+```bash
+'generation.joint_crystal.terminal_weights={geometry_repair:0.25}'
+```
+
+A separate experiment can additionally set `density:0.0` in this mapping to
+measure whether the density penalty obstructs final chemistry/contact repair.
+That removes only the final-stage shape penalty; it does not edit the density
+map or relax independent QC. It may permit substantial shape departure and is
+an experimental comparison, not a guarantee of improved structures. Whole-atom
+periodic collision, contact and ASU geometry checks remain necessary.
+
+All baseline, gradient, alpha-zero and trial evaluations within a final proposal
+use the same terminal objective. The controller never mutates its sampling
+objective. Logs include effective weights for both phases and `objective_phase`
+on proposals. Loss totals from different phases are not directly comparable.
+
 ### Matching the exported decode to proposal precision
 
 `generation.joint_crystal.options.final_decode_precision` defaults to `native`.
